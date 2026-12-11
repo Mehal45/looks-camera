@@ -1,0 +1,1033 @@
+package com.mehal.lookscamera;
+
+import android.Manifest;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.ColorMatrixColorFilter;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CaptureRequest;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.util.Range;
+import android.util.Rational;
+import android.util.Size;
+import android.view.MotionEvent;
+import android.view.OrientationEventListener;
+import android.view.ScaleGestureDetector;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.activity.ComponentActivity;
+import androidx.annotation.NonNull;
+import androidx.annotation.OptIn;
+import androidx.camera.camera2.interop.Camera2CameraControl;
+import androidx.camera.camera2.interop.Camera2CameraInfo;
+import androidx.camera.camera2.interop.CaptureRequestOptions;
+import androidx.camera.camera2.interop.Camera2Interop;
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop;
+import androidx.camera.core.Camera;
+import androidx.camera.core.CameraInfo;
+import androidx.camera.core.CameraSelector;
+import androidx.camera.core.FocusMeteringAction;
+import androidx.camera.core.ImageCapture;
+import androidx.camera.core.ImageCaptureException;
+import androidx.camera.core.ImageProxy;
+import androidx.camera.core.MeteringPoint;
+import androidx.camera.core.CameraEffect;
+import androidx.camera.core.MirrorMode;
+import androidx.camera.core.Preview;
+import androidx.camera.core.UseCaseGroup;
+import androidx.camera.video.FileDescriptorOutputOptions;
+import androidx.camera.core.resolutionselector.AspectRatioStrategy;
+import androidx.camera.core.resolutionselector.ResolutionSelector;
+import androidx.camera.core.resolutionselector.ResolutionStrategy;
+import androidx.camera.lifecycle.ProcessCameraProvider;
+import androidx.camera.video.FallbackStrategy;
+import androidx.camera.video.MediaStoreOutputOptions;
+import androidx.camera.video.PendingRecording;
+import androidx.camera.video.Quality;
+import androidx.camera.video.QualitySelector;
+import androidx.camera.video.Recorder;
+import androidx.camera.video.Recording;
+import androidx.camera.video.VideoCapture;
+import androidx.camera.video.VideoRecordEvent;
+import androidx.camera.view.PreviewView;
+
+import com.google.common.util.concurrent.ListenableFuture;
+
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends ComponentActivity {
+    private static final float WIDE = 2.39f;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private SharedPreferences prefs;
+
+    private PreviewView preview;
+    private View frame, barTop, barBottom, flashOverlay, panel, shutter;
+    private TextView flashBtn, evBtn, busy, recTime, modePhoto, modeVideo;
+    private boolean videoMode = false;
+    private VideoCapture<Recorder> videoCap;
+    private Recording recording;
+    private CameraCharacteristicsHelper ch;
+    private String lastMime = "image/jpeg";
+    private LinearLayout lensRow;
+
+    /** One lens button: which camera to open and what zoom to set on it. */
+    private static final class Lens {
+        final String label, cameraId;
+        final float zoom;
+        Lens(String label, String cameraId, float zoom) { this.label = label; this.cameraId = cameraId; this.zoom = zoom; }
+    }
+    private final List<Lens> lenses = new java.util.ArrayList<>();
+    private int lensIdx = 0;
+    private boolean stabSupported;
+    private ImageView thumb;
+    private LinearLayout looksRow, sliders;
+
+    private ProcessCameraProvider provider;
+    private Camera camera;
+    private ImageCapture capture;
+    private boolean front = false;
+    private int flashMode = ImageCapture.FLASH_MODE_OFF;
+    private Look look;
+    private LookProcessor gl;
+    private boolean glFailed;
+    private View strengthBox;
+    private TextView strengthLabel;
+    private SeekBar strengthBar;
+    /** Set when another app opened this camera to take one photo or video for it. */
+    private String captureAction;
+    private Uri captureOut;
+    private Uri lastPhoto;
+    private int rotation = Surface.ROTATION_0;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        setContentView(R.layout.main);
+        prefs = getSharedPreferences("looks", MODE_PRIVATE);
+        look = Look.load(prefs, prefs.getString("look", "cinematic"));
+        gl = new LookProcessor();
+        gl.setLook(look.effective());
+        gl.setDenoise(prefs.getBoolean("denoise", true));
+        String act = getIntent() != null ? getIntent().getAction() : null;
+        if (MediaStore.ACTION_IMAGE_CAPTURE.equals(act) || MediaStore.ACTION_VIDEO_CAPTURE.equals(act)) {
+            captureAction = act;
+            captureOut = getIntent().getParcelableExtra(MediaStore.EXTRA_OUTPUT);
+        }
+
+        preview = findViewById(R.id.preview);
+        frame = findViewById(R.id.frame);
+        barTop = findViewById(R.id.barTop);
+        barBottom = findViewById(R.id.barBottom);
+        flashOverlay = findViewById(R.id.flashOverlay);
+        panel = findViewById(R.id.panel);
+        shutter = findViewById(R.id.shutter);
+        flashBtn = findViewById(R.id.flash);
+        evBtn = findViewById(R.id.ev);
+        busy = findViewById(R.id.busy);
+        recTime = findViewById(R.id.recTime);
+        modePhoto = findViewById(R.id.modePhoto);
+        modeVideo = findViewById(R.id.modeVideo);
+        videoMode = prefs.getBoolean("video", false);
+        if (MediaStore.ACTION_IMAGE_CAPTURE.equals(captureAction)) videoMode = false;
+        if (MediaStore.ACTION_VIDEO_CAPTURE.equals(captureAction)) videoMode = true;
+        if (MediaStore.INTENT_ACTION_VIDEO_CAMERA.equals(act)) videoMode = true;
+        if (captureAction != null) {
+            modePhoto.setVisibility(View.GONE);
+            modeVideo.setVisibility(View.GONE);
+        }
+        modePhoto.setOnClickListener(v -> setMode(false));
+        modeVideo.setOnClickListener(v -> setMode(true));
+        showMode();
+        thumb = findViewById(R.id.thumb);
+        looksRow = findViewById(R.id.looks);
+        lensRow = findViewById(R.id.lensRow);
+        sliders = findViewById(R.id.sliders);
+        strengthBox = findViewById(R.id.strengthBox);
+        strengthLabel = findViewById(R.id.strengthLabel);
+        strengthBar = findViewById(R.id.strengthBar);
+        findViewById(R.id.strengthMore).setOnClickListener(v -> {
+            strengthBox.setVisibility(View.GONE);
+            openPanel();
+        });
+        findViewById(R.id.strengthReset).setOnClickListener(v -> strengthBar.setProgress(100));
+
+        preview.setImplementationMode(PreviewView.ImplementationMode.COMPATIBLE);
+        preview.setScaleType(PreviewView.ScaleType.FILL_CENTER);
+
+        // 4:3 viewfinder.
+        frame.post(() -> {
+            ViewGroup.LayoutParams lp = frame.getLayoutParams();
+            lp.height = frame.getWidth() * 4 / 3;
+            frame.setLayoutParams(lp);
+            frame.post(this::updateBars);
+        });
+
+        buildLookChips();
+        shutter.setOnClickListener(v -> {
+            if (videoMode) toggleRecord();
+            else takePhoto();
+        });
+        findViewById(R.id.flip).setOnClickListener(v -> {
+            if (recording != null) return;
+            front = !front;
+            bindCamera();
+        });
+        flashBtn.setOnClickListener(v -> cycleFlash());
+        evBtn.setOnClickListener(v -> openPanel());
+        findViewById(R.id.settings).setOnClickListener(v -> openPanel());
+        findViewById(R.id.done).setOnClickListener(v -> panel.setVisibility(View.GONE));
+        findViewById(R.id.reset).setOnClickListener(v -> {
+            Look.reset(prefs, look.id);
+            look = Look.load(prefs, look.id);
+            openPanel();
+            applyPreviewLook();
+        });
+        thumb.setOnClickListener(v -> {
+            if (lastPhoto == null) return;
+            startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(lastPhoto, lastMime)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        });
+        setupGestures();
+        thumb.setClipToOutline(true);
+        preview.getPreviewStreamState().observe(this, st -> {
+            if (st == PreviewView.StreamState.STREAMING) applyPreviewLook();
+        });
+
+        // Photos come out the right way round even though the screen stays portrait.
+        new OrientationEventListener(this) {
+            @Override
+            public void onOrientationChanged(int deg) {
+                if (deg == ORIENTATION_UNKNOWN) return;
+                int r = deg >= 45 && deg < 135 ? Surface.ROTATION_270
+                        : deg >= 135 && deg < 225 ? Surface.ROTATION_180
+                        : deg >= 225 && deg < 315 ? Surface.ROTATION_90 : Surface.ROTATION_0;
+                if (r != rotation) {
+                    rotation = r;
+                    if (capture != null) capture.setTargetRotation(r);
+                    if (videoCap != null && recording == null) videoCap.setTargetRotation(r);
+                }
+            }
+        }.enable();
+
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera();
+        else requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, @NonNull String[] perms, @NonNull int[] res) {
+        super.onRequestPermissionsResult(code, perms, res);
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera();
+        else Toast.makeText(this, "Looks Camera needs the camera permission.", Toast.LENGTH_LONG).show();
+    }
+
+    // ---------------- camera ----------------
+
+    private void startCamera() {
+        ListenableFuture<ProcessCameraProvider> f = ProcessCameraProvider.getInstance(this);
+        f.addListener(() -> {
+            try {
+                provider = f.get();
+                bindCamera();
+            } catch (Exception e) {
+                toast("Camera failed to start: " + e.getMessage());
+            }
+        }, getMainExecutor());
+    }
+
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private void bindCamera() {
+        if (provider == null) return;
+        CameraSelector facing = front ? CameraSelector.DEFAULT_FRONT_CAMERA : CameraSelector.DEFAULT_BACK_CAMERA;
+        List<CameraInfo> infos;
+        try {
+            infos = facing.filter(provider.getAvailableCameraInfos());
+        } catch (Exception e) {
+            infos = java.util.Collections.emptyList();
+        }
+        if (infos.isEmpty()) {
+            toast("No " + (front ? "front" : "back") + " camera found.");
+            front = !front;
+            return;
+        }
+        buildLenses(infos);
+        lensIdx = Math.max(0, Math.min(lenses.size() - 1, prefs.getInt(front ? "lensF" : "lensB", defaultLens())));
+        final Lens lens = lenses.get(lensIdx);
+        CameraInfo chosen = infos.get(0);
+        for (CameraInfo ci : infos) if (Camera2CameraInfo.from(ci).getCameraId().equals(lens.cameraId)) chosen = ci;
+        final String chosenId = Camera2CameraInfo.from(chosen).getCameraId();
+        CameraSelector selector = new CameraSelector.Builder().addCameraFilter(list -> {
+            List<CameraInfo> out = new java.util.ArrayList<>();
+            for (CameraInfo ci : list) if (Camera2CameraInfo.from(ci).getCameraId().equals(chosenId)) out.add(ci);
+            return out;
+        }).build();
+        ch = new CameraCharacteristicsHelper(Camera2CameraInfo.from(chosen));
+        showLenses();
+
+        ResolutionSelector res = new ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(new ResolutionStrategy(new Size(4032, 3024),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+                .build();
+
+        Preview.Builder pb = new Preview.Builder().setResolutionSelector(new ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY).build());
+        ImageCapture.Builder cb = new ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setResolutionSelector(res)
+                .setJpegQuality(100)
+                .setFlashMode(flashMode)
+                .setTargetRotation(rotation);
+        // Switch off the phone's own sharpening and keep its noise reduction light, so the app develops the photo.
+        boolean dn = prefs.getBoolean("denoise", true);
+        rawish(new Camera2Interop.Extender<>(pb), ch, dn);
+        rawish(new Camera2Interop.Extender<>(cb), ch, dn);
+
+        // Stabilization (the S24's front camera has no optical stabilizer, so this is the electronic kind).
+        stabSupported = false;
+        boolean wantStab = videoMode && prefs.getBoolean("stab", true);
+        boolean previewStab = false, videoStab = false;
+        try {
+            previewStab = Preview.getPreviewCapabilities(chosen).isStabilizationSupported();
+            videoStab = Recorder.getVideoCapabilities(chosen).isStabilizationSupported();
+        } catch (Exception ignored) {}
+        stabSupported = previewStab || videoStab;
+        if (wantStab && previewStab) pb.setPreviewStabilizationEnabled(true);
+
+        Preview p = pb.build();
+        p.setSurfaceProvider(preview.getSurfaceProvider());
+        provider.unbindAll();
+        capture = null;
+        videoCap = null;
+        UseCaseGroup.Builder group = new UseCaseGroup.Builder().addUseCase(p);
+        if (videoMode) {
+            Recorder rec = new Recorder.Builder()
+                    .setQualitySelector(QualitySelector.from(Quality.UHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
+                    .build();
+            VideoCapture.Builder<Recorder> vb = new VideoCapture.Builder<>(rec)
+                    .setMirrorMode(front && prefs.getBoolean("mirror", true) ? MirrorMode.MIRROR_MODE_ON_FRONT_ONLY : MirrorMode.MIRROR_MODE_OFF)
+                    .setTargetRotation(rotation);
+            if (wantStab && !previewStab && videoStab) vb.setVideoStabilizationEnabled(true);
+            videoCap = vb.build();
+            group.addUseCase(videoCap);
+        } else {
+            capture = cb.build();
+            group.addUseCase(capture);
+        }
+        // The look, applied live on the graphics chip to the viewfinder (and to the video being recorded).
+        if (!glFailed && gl.isReady()) {
+            int targets = videoMode ? (CameraEffect.PREVIEW | CameraEffect.VIDEO_CAPTURE) : CameraEffect.PREVIEW;
+            group.addEffect(new LookProcessor.Effect(gl, targets, err -> ui.post(() -> {
+                if (glFailed) return;
+                glFailed = true;
+                bindCamera();
+            })));
+        }
+        try {
+            camera = provider.bindToLifecycle(this, selector, group.build());
+        } catch (Exception e) {
+            if (!glFailed) {
+                glFailed = true;
+                bindCamera();
+                return;
+            }
+            toast("Camera failed: " + e.getMessage());
+            return;
+        }
+        camera.getCameraControl().setZoomRatio(lens.zoom);
+        applyEv();
+        applyPreviewLook();
+    }
+
+    // ---------------- lenses ----------------
+
+    /** 35 mm-equivalent focal length of a camera, used to tell ultra-wide / main / telephoto apart. */
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private static float equivFocal(CameraInfo ci) {
+        Camera2CameraInfo c = Camera2CameraInfo.from(ci);
+        float[] f = c.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        android.util.SizeF s = c.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        if (f == null || f.length == 0 || s == null) return 0;
+        double diag = Math.hypot(s.getWidth(), s.getHeight());
+        return (float) (f[0] * 43.27 / diag);
+    }
+
+    private static float maxZoom(CameraInfo ci) {
+        return ci.getZoomState().getValue() != null ? ci.getZoomState().getValue().getMaxZoomRatio() : 1f;
+    }
+
+    private static float minZoom(CameraInfo ci) {
+        return ci.getZoomState().getValue() != null ? ci.getZoomState().getValue().getMinZoomRatio() : 1f;
+    }
+
+    private static String fmt(float z) {
+        return (Math.abs(z - Math.round(z)) < 0.05f ? String.valueOf(Math.round(z)) : String.format(Locale.US, "%.1f", z)) + "x";
+    }
+
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private void buildLenses(List<CameraInfo> infos) {
+        lenses.clear();
+        if (front) {
+            // Selfie camera: the full sensor is the wide view; Samsung's normal selfie is cropped ~1.25x.
+            CameraInfo ci = infos.get(0);
+            String id = Camera2CameraInfo.from(ci).getCameraId();
+            if (maxZoom(ci) >= 1.25f) {
+                lenses.add(new Lens("0.8x", id, 1f));
+                lenses.add(new Lens("1x", id, 1.25f));
+            } else {
+                lenses.add(new Lens("1x", id, 1f));
+            }
+            return;
+        }
+        // Main camera = the back camera closest to a normal ~24 mm view.
+        CameraInfo main = infos.get(0);
+        float mainF = equivFocal(main);
+        for (CameraInfo ci : infos) {
+            float f = equivFocal(ci);
+            if (f > 0 && (mainF <= 0 || Math.abs(f - 24) < Math.abs(mainF - 24))) { main = ci; mainF = f; }
+        }
+        // If the phone gives one combined camera that zooms below 1x (it switches lenses itself), use zoom steps.
+        CameraInfo multi = null;
+        for (CameraInfo ci : infos) if (minZoom(ci) < 0.95f) { multi = ci; break; }
+        if (multi != null) {
+            String id = Camera2CameraInfo.from(multi).getCameraId();
+            lenses.add(new Lens(fmt(minZoom(multi)), id, minZoom(multi)));
+            lenses.add(new Lens("1x", id, 1f));
+            if (maxZoom(multi) >= 2.9f) lenses.add(new Lens("3x", id, 3f));
+            // A separate telephoto the combined camera can't reach.
+            if (maxZoom(multi) < 2.9f) addSeparate(infos, mainF, 1.8f, 99f);
+            return;
+        }
+        addSeparate(infos, mainF, 0f, 0.8f);                                         // ultra-wide
+        lenses.add(new Lens("1x", Camera2CameraInfo.from(main).getCameraId(), 1f)); // main
+        addSeparate(infos, mainF, 1.8f, 99f);                                        // telephoto
+        if (lenses.size() == 1 && maxZoom(main) >= 3f) lenses.add(new Lens("3x", Camera2CameraInfo.from(main).getCameraId(), 3f));
+    }
+
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private void addSeparate(List<CameraInfo> infos, float mainF, float lo, float hi) {
+        if (mainF <= 0) return;
+        for (CameraInfo ci : infos) {
+            float r = equivFocal(ci) / mainF;
+            if (r > lo && r < hi) {
+                lenses.add(new Lens(fmt(r), Camera2CameraInfo.from(ci).getCameraId(), 1f));
+                return;
+            }
+        }
+    }
+
+    private int defaultLens() {
+        for (int i = 0; i < lenses.size(); i++) if (lenses.get(i).label.equals("1x")) return i;
+        return 0;
+    }
+
+    private void showLenses() {
+        lensRow.removeAllViews();
+        float d = getResources().getDisplayMetrics().density;
+        for (int i = 0; i < lenses.size(); i++) {
+            final int k = i;
+            TextView t = new TextView(this);
+            t.setText(lenses.get(i).label);
+            t.setGravity(android.view.Gravity.CENTER);
+            t.setTextSize(12);
+            t.setTypeface(null, android.graphics.Typeface.BOLD);
+            t.setBackgroundResource(R.drawable.lens_btn);
+            t.setTextColor(i == lensIdx ? 0xFFFFC107 : 0xFFFFFFFF);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams((int) (42 * d), (int) (42 * d));
+            lp.setMargins((int) (6 * d), 0, (int) (6 * d), 0);
+            t.setLayoutParams(lp);
+            t.setOnClickListener(v -> {
+                if (recording != null || k == lensIdx) return;
+                Lens now = lenses.get(lensIdx), next = lenses.get(k);
+                prefs.edit().putInt(front ? "lensF" : "lensB", k).apply();
+                if (next.cameraId.equals(now.cameraId) && camera != null) {
+                    lensIdx = k;
+                    camera.getCameraControl().setZoomRatio(next.zoom);
+                    showLenses();
+                } else {
+                    bindCamera();
+                }
+            });
+            lensRow.addView(t);
+        }
+        lensRow.setVisibility(lenses.size() > 1 ? View.VISIBLE : View.GONE);
+    }
+
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private static <T> void rawish(Camera2Interop.Extender<T> e, CameraCharacteristicsHelper ch, boolean denoise) {
+        if (ch.has(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, CaptureRequest.EDGE_MODE_OFF)) {
+            e.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+        }
+        int want = denoise ? CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY : CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL;
+        int nr = ch.has(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, want)
+                ? want : CaptureRequest.NOISE_REDUCTION_MODE_FAST;
+        e.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nr);
+        e.setCaptureRequestOption(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED);
+        e.setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
+    }
+
+    /** Video camera settings: no sharpening (the look does it), clean noise, optional 24 fps. */
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private void applyVideoLook() {
+        if (camera == null || ch == null) return;
+        Camera2CameraControl cc = Camera2CameraControl.from(camera.getCameraControl());
+        if (!videoMode) {
+            cc.clearCaptureRequestOptions();
+            return;
+        }
+        CaptureRequestOptions.Builder o = new CaptureRequestOptions.Builder();
+        o.setCaptureRequestOption(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED);
+        if (ch.has(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, CaptureRequest.EDGE_MODE_OFF)) {
+            o.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+        }
+        // Colours stay the phone's own natural ones; only sharpening is off (soft) and noise is cleaned well.
+        int nr = prefs.getBoolean("denoise", true) ? CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY : CaptureRequest.NOISE_REDUCTION_MODE_FAST;
+        if (ch.has(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, nr)) {
+            o.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nr);
+        }
+        if (prefs.getBoolean("fps24", true)) {
+            Range<Integer>[] ranges = ch.info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+            if (ranges != null) for (Range<Integer> r : ranges) {
+                if (r.getLower() == 24 && r.getUpper() == 24) {
+                    o.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, r);
+                    break;
+                }
+            }
+        }
+        cc.setCaptureRequestOptions(o.build());
+    }
+
+    private void setMode(boolean video) {
+        if (recording != null || video == videoMode) return;
+        videoMode = video;
+        prefs.edit().putBoolean("video", video).apply();
+        showMode();
+        bindCamera();
+    }
+
+    private void showMode() {
+        modePhoto.setTextColor(videoMode ? 0x99FFFFFF : 0xFFFFC107);
+        modeVideo.setTextColor(videoMode ? 0xFFFFC107 : 0x99FFFFFF);
+        shutter.setBackgroundResource(videoMode ? R.drawable.shutter_video : R.drawable.shutter);
+    }
+
+    private void toggleRecord() {
+        if (recording != null) {
+            recording.stop();
+            recording = null;
+            return;
+        }
+        if (videoCap == null) return;
+        String name = "LOOKS_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Video.Media.DISPLAY_NAME, name + ".mp4");
+        v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+        v.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Looks Camera");
+        MediaStoreOutputOptions out = new MediaStoreOutputOptions.Builder(getContentResolver(),
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI).setContentValues(v).build();
+        PendingRecording pr;
+        android.os.ParcelFileDescriptor pfd = null;
+        if (MediaStore.ACTION_VIDEO_CAPTURE.equals(captureAction) && captureOut != null) {
+            try {
+                pfd = getContentResolver().openFileDescriptor(captureOut, "rw");
+            } catch (Exception ignored) {}
+        }
+        if (pfd != null) {
+            pr = videoCap.getOutput().prepareRecording(this, new FileDescriptorOutputOptions.Builder(pfd).build());
+        } else {
+            pr = videoCap.getOutput().prepareRecording(this, out);
+        }
+        final android.os.ParcelFileDescriptor fpfd = pfd;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            pr = withAudio(pr);
+        }
+        recording = pr.start(getMainExecutor(), ev -> {
+            if (ev instanceof VideoRecordEvent.Start) {
+                shutter.setBackgroundResource(R.drawable.shutter_stop);
+                recTime.setText("00:00");
+                recTime.setVisibility(View.VISIBLE);
+            } else if (ev instanceof VideoRecordEvent.Status) {
+                long sec = ev.getRecordingStats().getRecordedDurationNanos() / 1_000_000_000L;
+                recTime.setText(String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60));
+            } else if (ev instanceof VideoRecordEvent.Finalize) {
+                VideoRecordEvent.Finalize f = (VideoRecordEvent.Finalize) ev;
+                recording = null;
+                recTime.setVisibility(View.GONE);
+                showMode();
+                if (fpfd != null) try { fpfd.close(); } catch (Exception ignored) {}
+                Uri uri = fpfd != null ? captureOut : f.getOutputResults().getOutputUri();
+                if (captureAction != null && uri != null && !Uri.EMPTY.equals(uri)) {
+                    setResult(RESULT_OK, new Intent().setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                    finish();
+                    return;
+                }
+                if (uri == null || Uri.EMPTY.equals(uri)) {
+                    toast("Video failed to save (error " + f.getError() + ").");
+                    return;
+                }
+                lastPhoto = uri;
+                lastMime = "video/mp4";
+                worker.execute(() -> {
+                    try {
+                        Bitmap th = getContentResolver().loadThumbnail(uri, new Size(160, 160), null);
+                        ui.post(() -> thumb.setImageBitmap(th));
+                    } catch (Exception ignored) {}
+                });
+            }
+        });
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private static PendingRecording withAudio(PendingRecording pr) {
+        return pr.withAudioEnabled();
+    }
+
+    /** Reads which processing modes this camera allows. */
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private static final class CameraCharacteristicsHelper {
+        final Camera2CameraInfo info;
+
+        CameraCharacteristicsHelper(Camera2CameraInfo info) {
+            this.info = info;
+        }
+
+        boolean has(CameraCharacteristics.Key<int[]> key, int mode) {
+            int[] modes = info.getCameraCharacteristic(key);
+            if (modes == null) return false;
+            for (int m : modes) if (m == mode) return true;
+            return false;
+        }
+    }
+
+    private float evSetting() {
+        return prefs.getFloat("ev", -0.7f);
+    }
+
+    private void applyEv() {
+        float ev = evSetting();
+        evBtn.setText(String.format(Locale.US, "%+.1f EV", ev).replace("+0.0", "0.0"));
+        if (camera == null) return;
+        Range<Integer> range = camera.getCameraInfo().getExposureState().getExposureCompensationRange();
+        Rational step = camera.getCameraInfo().getExposureState().getExposureCompensationStep();
+        if (step == null || step.floatValue() == 0) return;
+        int idx = Math.round(ev / step.floatValue());
+        idx = Math.max(range.getLower(), Math.min(range.getUpper(), idx));
+        camera.getCameraControl().setExposureCompensationIndex(idx);
+    }
+
+    private void cycleFlash() {
+        flashMode = flashMode == ImageCapture.FLASH_MODE_OFF ? ImageCapture.FLASH_MODE_AUTO
+                : flashMode == ImageCapture.FLASH_MODE_AUTO ? ImageCapture.FLASH_MODE_ON : ImageCapture.FLASH_MODE_OFF;
+        flashBtn.setText(flashMode == ImageCapture.FLASH_MODE_OFF ? "FLASH OFF"
+                : flashMode == ImageCapture.FLASH_MODE_AUTO ? "FLASH AUTO" : "FLASH ON");
+        if (capture != null) capture.setFlashMode(flashMode);
+        if (videoMode && camera != null) camera.getCameraControl().enableTorch(flashMode == ImageCapture.FLASH_MODE_ON);
+    }
+
+    private void setupGestures() {
+        ScaleGestureDetector pinch = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScale(@NonNull ScaleGestureDetector d) {
+                if (camera == null || camera.getCameraInfo().getZoomState().getValue() == null) return false;
+                float z = camera.getCameraInfo().getZoomState().getValue().getZoomRatio() * d.getScaleFactor();
+                camera.getCameraControl().setZoomRatio(z);
+                return true;
+            }
+        });
+        preview.setOnTouchListener((v, e) -> {
+            pinch.onTouchEvent(e);
+            if (e.getAction() == MotionEvent.ACTION_UP && !pinch.isInProgress() && e.getPointerCount() == 1 && camera != null) {
+                MeteringPoint pt = preview.getMeteringPointFactory().createPoint(e.getX(), e.getY());
+                camera.getCameraControl().startFocusAndMetering(new FocusMeteringAction.Builder(pt).build());
+                v.performClick();
+            }
+            return true;
+        });
+    }
+
+    // ---------------- looks ----------------
+
+    private void buildLookChips() {
+        looksRow.removeAllViews();
+        for (Look l : Look.PRESETS) {
+            TextView t = (TextView) getLayoutInflater().inflate(R.layout.chip, looksRow, false);
+            t.setText(l.name);
+            boolean on = l.id.equals(look.id);
+            t.setBackgroundResource(on ? R.drawable.chip_on : R.drawable.chip_off);
+            t.setTextColor(on ? 0xFF000000 : 0xFFFFFFFF);
+            t.setOnClickListener(v -> {
+                if (l.id.equals(look.id)) {
+                    toggleStrength();
+                    return;
+                }
+                strengthBox.setVisibility(View.GONE);
+                look = Look.load(prefs, l.id);
+                prefs.edit().putString("look", l.id).apply();
+                buildLookChips();
+                applyPreviewLook();
+            });
+            looksRow.addView(t);
+        }
+    }
+
+    /** Pop-up to make the selected look stronger or weaker. */
+    private void toggleStrength() {
+        if (strengthBox.getVisibility() == View.VISIBLE) {
+            strengthBox.setVisibility(View.GONE);
+            return;
+        }
+        strengthBar.setOnSeekBarChangeListener(null);
+        strengthBar.setMax(200);
+        strengthBar.setProgress(look.strength);
+        strengthLabel.setText(look.name + "   " + look.strength + "%");
+        strengthBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int p, boolean user) {
+                look.strength = p;
+                strengthLabel.setText(look.name + "   " + p + "%");
+                applyPreviewLook();
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) { look.save(prefs); }
+        });
+        strengthBox.setVisibility(View.VISIBLE);
+    }
+
+    /** Shows the current look live in the viewfinder (and on video). */
+    private void applyPreviewLook() {
+        applyVideoLook();
+        Look eff = look.effective();
+        gl.setLook(eff);
+        TextureView tv = findTexture(preview);
+        if (tv == null) return;
+        if ((!glFailed && gl.isReady()) || videoMode) {
+            tv.setLayerType(View.LAYER_TYPE_NONE, null);
+            return;
+        }
+        // Fallback if the graphics chip path isn't available: colours only.
+        Paint p = new Paint();
+        p.setColorFilter(new ColorMatrixColorFilter(Processor.previewMatrix(eff)));
+        tv.setLayerType(View.LAYER_TYPE_HARDWARE, p);
+    }
+
+    private static TextureView findTexture(View v) {
+        if (v instanceof TextureView) return (TextureView) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                TextureView t = findTexture(g.getChildAt(i));
+                if (t != null) return t;
+            }
+        }
+        return null;
+    }
+
+    private void openPanel() {
+        ((TextView) findViewById(R.id.panelTitle)).setText(look.name);
+        ((TextView) findViewById(R.id.panelAbout)).setText(look.about + " Changes are saved for this look.");
+        sliders.removeAllViews();
+        for (int i = 0; i < Look.KEYS.length; i++) {
+            final int k = i;
+            TextView label = (TextView) getLayoutInflater().inflate(R.layout.slider_label, sliders, false);
+            SeekBar bar = (SeekBar) getLayoutInflater().inflate(R.layout.slider, sliders, false);
+            int min = Look.MIN[k];
+            bar.setMax(100 - min);
+            bar.setProgress(look.v[k] - min);
+            label.setText(Look.LABELS[k] + "   " + look.v[k]);
+            bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                @Override public void onProgressChanged(SeekBar s, int p, boolean user) {
+                    look.v[k] = p + min;
+                    label.setText(Look.LABELS[k] + "   " + look.v[k]);
+                    applyPreviewLook();
+                }
+                @Override public void onStartTrackingTouch(SeekBar s) {}
+                @Override public void onStopTrackingTouch(SeekBar s) { look.save(prefs); }
+            });
+            sliders.addView(label);
+            sliders.addView(bar);
+        }
+
+        // Capture brightness (EV), -2.0 .. +1.0 in 0.1 steps.
+        TextView evLabel = findViewById(R.id.evLabel);
+        SeekBar evBar = findViewById(R.id.evBar);
+        evBar.setMax(30);
+        evBar.setProgress(Math.round((evSetting() + 2f) * 10));
+        evLabel.setText(String.format(Locale.US, "Camera exposure   %+.1f EV", evSetting()));
+        evBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean user) {
+                float ev = p / 10f - 2f;
+                prefs.edit().putFloat("ev", ev).apply();
+                evLabel.setText(String.format(Locale.US, "Camera exposure   %+.1f EV", ev));
+                applyEv();
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+
+        Switch wide = findViewById(R.id.wide);
+        wide.setChecked(prefs.getBoolean("wide", false));
+        wide.setOnCheckedChangeListener((s, on) -> {
+            prefs.edit().putBoolean("wide", on).apply();
+            updateBars();
+        });
+        Switch fps = findViewById(R.id.fps24);
+        fps.setChecked(prefs.getBoolean("fps24", true));
+        fps.setOnCheckedChangeListener((sw, on) -> {
+            prefs.edit().putBoolean("fps24", on).apply();
+            applyVideoLook();
+        });
+        Switch dn = findViewById(R.id.denoise);
+        dn.setChecked(prefs.getBoolean("denoise", true));
+        dn.setOnCheckedChangeListener((sw, on) -> {
+            prefs.edit().putBoolean("denoise", on).apply();
+            gl.setDenoise(on);
+            if (recording == null) bindCamera();
+        });
+        Switch mir = findViewById(R.id.mirror);
+        mir.setChecked(prefs.getBoolean("mirror", true));
+        mir.setOnCheckedChangeListener((sw, on) -> {
+            prefs.edit().putBoolean("mirror", on).apply();
+            if (videoMode && front && recording == null) bindCamera();
+        });
+        Switch stab = findViewById(R.id.stab);
+        stab.setChecked(prefs.getBoolean("stab", true));
+        stab.setText(stabSupported || !videoMode ? "Stabilize video" : "Stabilize video (this lens doesn't support it)");
+        stab.setOnCheckedChangeListener((sw, on) -> {
+            prefs.edit().putBoolean("stab", on).apply();
+            if (videoMode && recording == null) bindCamera();
+        });
+        Switch orig = findViewById(R.id.original);
+        orig.setChecked(prefs.getBoolean("original", false));
+        orig.setOnCheckedChangeListener((s, on) -> prefs.edit().putBoolean("original", on).apply());
+
+        panel.setVisibility(View.VISIBLE);
+    }
+
+    /** Guide bars showing the 2.39:1 crop when the phone is held sideways. */
+    private void updateBars() {
+        boolean on = prefs.getBoolean("wide", false);
+        int h = frame.getHeight(), w = frame.getWidth();
+        if (!on || h == 0) {
+            barTop.setVisibility(View.GONE);
+            barBottom.setVisibility(View.GONE);
+            return;
+        }
+        // Held sideways, the long side of the 4:3 frame is the height on screen.
+        int keep = Math.round(h / WIDE);
+        int side = Math.max(0, (w - keep) / 2);
+        // Bars on left and right in portrait view (they are top/bottom when the phone is turned).
+        android.widget.FrameLayout.LayoutParams la = new android.widget.FrameLayout.LayoutParams(side, ViewGroup.LayoutParams.MATCH_PARENT, android.view.Gravity.START);
+        android.widget.FrameLayout.LayoutParams lc = new android.widget.FrameLayout.LayoutParams(side, ViewGroup.LayoutParams.MATCH_PARENT, android.view.Gravity.END);
+        barTop.setLayoutParams(la);
+        barBottom.setLayoutParams(lc);
+        barTop.setVisibility(View.VISIBLE);
+        barBottom.setVisibility(View.VISIBLE);
+    }
+
+    // ---------------- capture ----------------
+
+    private void takePhoto() {
+        if (capture == null) return;
+        shutter.setEnabled(false);
+        flashOverlay.setAlpha(0.8f);
+        flashOverlay.animate().alpha(0f).setDuration(220).start();
+        final Look using = look.effective();
+        final boolean mirror = front && prefs.getBoolean("mirror", true);
+        final String forApp = captureAction;
+        final Uri appOut = captureOut;
+        final boolean wide = prefs.getBoolean("wide", false);
+        final boolean keepOriginal = prefs.getBoolean("original", false);
+        final boolean denoise = prefs.getBoolean("denoise", true);
+        capture.takePicture(worker, new ImageCapture.OnImageCapturedCallback() {
+            @Override
+            public void onCaptureSuccess(@NonNull ImageProxy image) {
+                ui.post(() -> {
+                    busy.setVisibility(View.VISIBLE);
+                    shutter.setEnabled(true);
+                });
+                try {
+                    int rot = image.getImageInfo().getRotationDegrees();
+                    ByteBuffer buf = image.getPlanes()[0].getBuffer();
+                    byte[] jpeg = new byte[buf.remaining()];
+                    buf.get(jpeg);
+                    image.close();
+
+                    Bitmap bmp = decode(jpeg);
+                    bmp = orient(bmp, rot, mirror);
+                    if (wide && bmp.getWidth() > bmp.getHeight()) bmp = cropWide(bmp);
+                    String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                    if (keepOriginal && forApp == null) save(bmp, "LOOKS_" + stamp + "_original");
+                    if (using.digicam) bmp = shrink(bmp, 1600); // ~2 megapixels, like a 1999 camera
+                    Bitmap done = Processor.apply(bmp, using, denoise);
+                    bmp.recycle();
+                    if (using.digicam) dateStamp(done);
+                    if (forApp != null) {
+                        returnPhoto(done, appOut);
+                        return;
+                    }
+                    Uri uri = save(done, "LOOKS_" + stamp);
+                    Bitmap small = Bitmap.createScaledBitmap(done, 160, Math.max(1, 160 * done.getHeight() / done.getWidth()), true);
+                    done.recycle();
+                    ui.post(() -> {
+                        lastPhoto = uri;
+                        lastMime = "image/jpeg";
+                        thumb.setImageBitmap(small);
+                        busy.setVisibility(View.GONE);
+                    });
+                } catch (Throwable t) {
+                    ui.post(() -> {
+                        busy.setVisibility(View.GONE);
+                        toast("Couldn't save the photo: " + t.getMessage());
+                    });
+                }
+            }
+
+            @Override
+            public void onError(@NonNull ImageCaptureException e) {
+                ui.post(() -> {
+                    shutter.setEnabled(true);
+                    toast("Capture failed: " + e.getMessage());
+                });
+            }
+        });
+    }
+
+    private static Bitmap decode(byte[] jpeg) {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, o);
+        int sample = 1;
+        while (Math.max(o.outWidth, o.outHeight) / sample > 4600) sample *= 2; // keep memory sane on 50/200 MP sensors
+        o = new BitmapFactory.Options();
+        o.inSampleSize = sample;
+        o.inMutable = false;
+        return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, o);
+    }
+
+    private static Bitmap orient(Bitmap b, int degrees, boolean mirror) {
+        if (degrees == 0 && !mirror) return b;
+        Matrix m = new Matrix();
+        m.postRotate(degrees);
+        if (mirror) m.postScale(-1, 1);
+        Bitmap r = Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+        if (r != b) b.recycle();
+        return r;
+    }
+
+    private static Bitmap shrink(Bitmap b, int longSide) {
+        int w = b.getWidth(), h = b.getHeight(), m = Math.max(w, h);
+        if (m <= longSide) return b;
+        Bitmap r = Bitmap.createScaledBitmap(b, w * longSide / m, h * longSide / m, true);
+        if (r != b) b.recycle();
+        return r;
+    }
+
+    /** Orange LCD-style date in the corner, like old digital cameras printed. */
+    private static void dateStamp(Bitmap b) {
+        Bitmap m = b.isMutable() ? b : null;
+        if (m == null) return;
+        android.graphics.Canvas c = new android.graphics.Canvas(m);
+        String text = new SimpleDateFormat("''yy MM dd", Locale.US).format(new Date());
+        float size = Math.min(b.getWidth(), b.getHeight()) * 0.045f;
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setTypeface(android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD));
+        p.setTextSize(size);
+        p.setTextAlign(Paint.Align.RIGHT);
+        float x = b.getWidth() - size * 1.2f, y = b.getHeight() - size * 1.1f;
+        p.setColor(0xAAFF5A1F);
+        p.setMaskFilter(new android.graphics.BlurMaskFilter(size * 0.25f, android.graphics.BlurMaskFilter.Blur.NORMAL));
+        c.drawText(text, x, y, p);
+        p.setMaskFilter(null);
+        p.setColor(0xFFFF9A3C);
+        c.drawText(text, x, y, p);
+    }
+
+    /** Another app asked for a photo: hand it back and close. */
+    private void returnPhoto(Bitmap done, Uri out) throws Exception {
+        Intent data = new Intent();
+        if (out != null) {
+            try (OutputStream o = getContentResolver().openOutputStream(out)) {
+                if (o == null || !done.compress(Bitmap.CompressFormat.JPEG, 95, o)) throw new Exception("write failed");
+            }
+            done.recycle();
+        } else {
+            Bitmap small = shrink(done, 640);
+            data.putExtra("data", small);
+        }
+        ui.post(() -> {
+            setResult(RESULT_OK, data);
+            finish();
+        });
+    }
+
+    private static Bitmap cropWide(Bitmap b) {
+        int h = Math.round(b.getWidth() / WIDE);
+        if (h >= b.getHeight()) return b;
+        Bitmap c = Bitmap.createBitmap(b, 0, (b.getHeight() - h) / 2, b.getWidth(), h);
+        if (c != b) b.recycle();
+        return c;
+    }
+
+    private Uri save(Bitmap bmp, String name) throws Exception {
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Images.Media.DISPLAY_NAME, name + ".jpg");
+        v.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+        v.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Looks Camera");
+        v.put(MediaStore.Images.Media.IS_PENDING, 1);
+        Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+        if (uri == null) throw new Exception("no storage");
+        try (OutputStream o = getContentResolver().openOutputStream(uri)) {
+            if (o == null || !bmp.compress(Bitmap.CompressFormat.JPEG, 95, o)) throw new Exception("write failed");
+        }
+        v.clear();
+        v.put(MediaStore.Images.Media.IS_PENDING, 0);
+        getContentResolver().update(uri, v, null, null);
+        return uri;
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (recording != null) {
+            recording.stop();
+            recording = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        worker.shutdown();
+        if (gl != null) gl.release();
+    }
+}

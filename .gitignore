@@ -1,0 +1,8 @@
+.gradle/
+build/
+local.properties
+*.apk
+
+# Signing keys never go in this repo
+*.jks
+*.keystore

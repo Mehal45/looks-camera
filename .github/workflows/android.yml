@@ -1,0 +1,49 @@
+name: Build Android app
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["README.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build APK
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          KEYSTORE_FILE="$RUNNER_TEMP/release.jks" gradle :app:assembleRelease --no-daemon
+
+      - name: Name the APK
+        run: cp app/build/outputs/apk/release/app-release.apk LooksCamera.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LooksCamera-apk
+          path: LooksCamera.apk
+
+      - name: Publish as the "latest" release (easy to download on the phone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest LooksCamera.apk --title "Looks Camera (latest)" \
+            --notes "Version 1.0.${{ github.run_number }}. On your Android phone: tap LooksCamera.apk below to download it, open it, then tap Install (and Install anyway if a warning appears)."
