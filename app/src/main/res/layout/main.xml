@@ -196,6 +196,22 @@
                 android:text="PHOTO" />
 
             <TextView
+                android:id="@+id/modePortrait"
+                style="@style/Mode"
+                android:text="PORTRAIT" />
+
+            <TextView
+                android:id="@+id/modeMacro"
+                style="@style/Mode"
+                android:text="MACRO" />
+
+            <TextView
+                android:id="@+id/modeNight"
+                style="@style/Mode"
+                android:visibility="gone"
+                android:text="NIGHT" />
+
+            <TextView
                 android:id="@+id/modeVideo"
                 style="@style/Mode"
                 android:text="VIDEO" />

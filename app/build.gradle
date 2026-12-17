@@ -52,4 +52,6 @@ dependencies {
     implementation "androidx.camera:camera-video:$camerax"
     implementation 'androidx.activity:activity:1.9.3'
     implementation 'androidx.exifinterface:exifinterface:1.3.7'
+    // Finds the person in Portrait mode (runs on the phone, model is bundled in the app).
+    implementation 'com.google.mlkit:segmentation-selfie:16.0.0-beta6'
 }

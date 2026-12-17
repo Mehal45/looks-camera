@@ -81,6 +81,15 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import androidx.camera.extensions.ExtensionMode;
+import androidx.camera.extensions.ExtensionsManager;
+import com.google.android.gms.tasks.Tasks;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.segmentation.Segmentation;
+import com.google.mlkit.vision.segmentation.SegmentationMask;
+import com.google.mlkit.vision.segmentation.Segmenter;
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions;
+
 public class MainActivity extends ComponentActivity {
     private static final float WIDE = 2.39f;
 
@@ -90,8 +99,14 @@ public class MainActivity extends ComponentActivity {
 
     private PreviewView preview;
     private View frame, barTop, barBottom, flashOverlay, panel, shutter;
-    private TextView flashBtn, evBtn, busy, recTime, modePhoto, modeVideo;
+    private TextView flashBtn, evBtn, busy, recTime, modePhoto, modeVideo, modePortrait, modeMacro, modeNight;
     private boolean videoMode = false;
+    /** Photo modes. */
+    private static final int KIND_PHOTO = 0, KIND_PORTRAIT = 1, KIND_MACRO = 2, KIND_NIGHT = 3;
+    private int kind = KIND_PHOTO;
+    private ExtensionsManager extensions;
+    /** True while the look is drawn live by the graphics chip (not in Night mode, which uses the phone's night processing). */
+    private boolean effectActive;
     private VideoCapture<Recorder> videoCap;
     private Recording recording;
     private CameraCharacteristicsHelper ch;
@@ -155,15 +170,26 @@ public class MainActivity extends ComponentActivity {
         recTime = findViewById(R.id.recTime);
         modePhoto = findViewById(R.id.modePhoto);
         modeVideo = findViewById(R.id.modeVideo);
+        modePortrait = findViewById(R.id.modePortrait);
+        modeMacro = findViewById(R.id.modeMacro);
+        modeNight = findViewById(R.id.modeNight);
         videoMode = prefs.getBoolean("video", false);
+        kind = prefs.getInt("kind", KIND_PHOTO);
+        if (kind == KIND_NIGHT) kind = KIND_PHOTO; // only offered once we know the phone supports it
         if (MediaStore.ACTION_IMAGE_CAPTURE.equals(captureAction)) videoMode = false;
         if (MediaStore.ACTION_VIDEO_CAPTURE.equals(captureAction)) videoMode = true;
         if (MediaStore.INTENT_ACTION_VIDEO_CAMERA.equals(act)) videoMode = true;
         if (captureAction != null) {
             modePhoto.setVisibility(View.GONE);
             modeVideo.setVisibility(View.GONE);
+            modePortrait.setVisibility(View.GONE);
+            modeMacro.setVisibility(View.GONE);
+            kind = KIND_PHOTO;
         }
-        modePhoto.setOnClickListener(v -> setMode(false));
+        modePhoto.setOnClickListener(v -> setKind(KIND_PHOTO));
+        modePortrait.setOnClickListener(v -> setKind(KIND_PORTRAIT));
+        modeMacro.setOnClickListener(v -> setKind(KIND_MACRO));
+        modeNight.setOnClickListener(v -> setKind(KIND_NIGHT));
         modeVideo.setOnClickListener(v -> setMode(true));
         showMode();
         thumb = findViewById(R.id.thumb);
@@ -199,6 +225,7 @@ public class MainActivity extends ComponentActivity {
             if (recording != null) return;
             front = !front;
             bindCamera();
+            updateNightButton();
         });
         flashBtn.setOnClickListener(v -> cycleFlash());
         evBtn.setOnClickListener(v -> openPanel());
@@ -256,6 +283,13 @@ public class MainActivity extends ComponentActivity {
             try {
                 provider = f.get();
                 bindCamera();
+                ListenableFuture<ExtensionsManager> ef = ExtensionsManager.getInstanceAsync(this, provider);
+                ef.addListener(() -> {
+                    try {
+                        extensions = ef.get();
+                        updateNightButton();
+                    } catch (Exception ignored) {}
+                }, getMainExecutor());
             } catch (Exception e) {
                 toast("Camera failed to start: " + e.getMessage());
             }
@@ -279,7 +313,8 @@ public class MainActivity extends ComponentActivity {
         }
         buildLenses(infos);
         lensIdx = Math.max(0, Math.min(lenses.size() - 1, prefs.getInt(front ? "lensF" : "lensB", defaultLens())));
-        final Lens lens = lenses.get(lensIdx);
+        final boolean macro = !videoMode && kind == KIND_MACRO;
+        final Lens lens = macro ? macroLens(infos) : lenses.get(lensIdx);
         CameraInfo chosen = infos.get(0);
         for (CameraInfo ci : infos) if (Camera2CameraInfo.from(ci).getCameraId().equals(lens.cameraId)) chosen = ci;
         final String chosenId = Camera2CameraInfo.from(chosen).getCameraId();
@@ -288,8 +323,12 @@ public class MainActivity extends ComponentActivity {
             for (CameraInfo ci : list) if (Camera2CameraInfo.from(ci).getCameraId().equals(chosenId)) out.add(ci);
             return out;
         }).build();
+        // Night: the phone's own multi-frame night processing (the look is still applied to the photo afterwards).
+        final boolean night = !videoMode && kind == KIND_NIGHT && nightSupported(selector);
+        if (night) selector = extensions.getExtensionEnabledCameraSelector(selector, ExtensionMode.NIGHT);
         ch = new CameraCharacteristicsHelper(Camera2CameraInfo.from(chosen));
         showLenses();
+        if (macro) lensRow.setVisibility(View.GONE);
 
         ResolutionSelector res = new ResolutionSelector.Builder()
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
@@ -307,8 +346,14 @@ public class MainActivity extends ComponentActivity {
                 .setTargetRotation(rotation);
         // Switch off the phone's own sharpening and keep its noise reduction light, so the app develops the photo.
         boolean dn = prefs.getBoolean("denoise", true);
-        rawish(new Camera2Interop.Extender<>(pb), ch, dn);
-        rawish(new Camera2Interop.Extender<>(cb), ch, dn);
+        if (!night) {
+            rawish(new Camera2Interop.Extender<>(pb), ch, dn);
+            rawish(new Camera2Interop.Extender<>(cb), ch, dn);
+        }
+        if (macro && ch.has(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES, CaptureRequest.CONTROL_AF_MODE_MACRO)) {
+            new Camera2Interop.Extender<>(pb).setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_MACRO);
+            new Camera2Interop.Extender<>(cb).setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_MACRO);
+        }
 
         // Stabilization (the S24's front camera has no optical stabilizer, so this is the electronic kind).
         stabSupported = false;
@@ -342,7 +387,8 @@ public class MainActivity extends ComponentActivity {
             group.addUseCase(capture);
         }
         // The look, applied live on the graphics chip to the viewfinder (and to the video being recorded).
-        if (!glFailed && gl.isReady()) {
+        effectActive = !night && !glFailed && gl.isReady();
+        if (effectActive) {
             int targets = videoMode ? (CameraEffect.PREVIEW | CameraEffect.VIDEO_CAPTURE) : CameraEffect.PREVIEW;
             group.addEffect(new LookProcessor.Effect(gl, targets, err -> ui.post(() -> {
                 if (glFailed) return;
@@ -364,6 +410,34 @@ public class MainActivity extends ComponentActivity {
         camera.getCameraControl().setZoomRatio(lens.zoom);
         applyEv();
         applyPreviewLook();
+    }
+
+    /** Shows the NIGHT button only on phones whose camera offers a night mode to apps. */
+    private void updateNightButton() {
+        boolean ok = captureAction == null && extensions != null && provider != null && nightSupported(
+                front ? CameraSelector.DEFAULT_FRONT_CAMERA : CameraSelector.DEFAULT_BACK_CAMERA);
+        modeNight.setVisibility(ok ? View.VISIBLE : View.GONE);
+    }
+
+    private boolean nightSupported(CameraSelector s) {
+        try {
+            return extensions != null && extensions.isExtensionAvailable(s, ExtensionMode.NIGHT);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Macro: the lens that can focus closest, magnified 2x. */
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private Lens macroLens(List<CameraInfo> infos) {
+        CameraInfo best = infos.get(0);
+        float bestD = -1;
+        for (CameraInfo ci : infos) {
+            Float d = Camera2CameraInfo.from(ci).getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            float v = d == null ? 0 : d; // dioptres: bigger = closer focus
+            if (v > bestD) { bestD = v; best = ci; }
+        }
+        return new Lens("macro", Camera2CameraInfo.from(best).getCameraId(), Math.max(1f, Math.min(2f, maxZoom(best))));
     }
 
     // ---------------- lenses ----------------
@@ -532,9 +606,22 @@ public class MainActivity extends ComponentActivity {
         bindCamera();
     }
 
+    private void setKind(int k) {
+        if (recording != null || (!videoMode && k == kind)) return;
+        kind = k;
+        videoMode = false;
+        prefs.edit().putBoolean("video", false).putInt("kind", k).apply();
+        showMode();
+        bindCamera();
+    }
+
     private void showMode() {
-        modePhoto.setTextColor(videoMode ? 0x99FFFFFF : 0xFFFFC107);
-        modeVideo.setTextColor(videoMode ? 0xFFFFC107 : 0x99FFFFFF);
+        int on = 0xFFFFC107, off = 0x99FFFFFF;
+        modePhoto.setTextColor(!videoMode && kind == KIND_PHOTO ? on : off);
+        modePortrait.setTextColor(!videoMode && kind == KIND_PORTRAIT ? on : off);
+        modeMacro.setTextColor(!videoMode && kind == KIND_MACRO ? on : off);
+        modeNight.setTextColor(!videoMode && kind == KIND_NIGHT ? on : off);
+        modeVideo.setTextColor(videoMode ? on : off);
         shutter.setBackgroundResource(videoMode ? R.drawable.shutter_video : R.drawable.shutter);
     }
 
@@ -726,7 +813,7 @@ public class MainActivity extends ComponentActivity {
         gl.setLook(eff);
         TextureView tv = findTexture(preview);
         if (tv == null) return;
-        if ((!glFailed && gl.isReady()) || videoMode) {
+        if (effectActive || videoMode) {
             tv.setLayerType(View.LAYER_TYPE_NONE, null);
             return;
         }
@@ -864,6 +951,7 @@ public class MainActivity extends ComponentActivity {
         final boolean wide = prefs.getBoolean("wide", false);
         final boolean keepOriginal = prefs.getBoolean("original", false);
         final boolean denoise = prefs.getBoolean("denoise", true);
+        final boolean portrait = kind == KIND_PORTRAIT;
         capture.takePicture(worker, new ImageCapture.OnImageCapturedCallback() {
             @Override
             public void onCaptureSuccess(@NonNull ImageProxy image) {
@@ -883,10 +971,10 @@ public class MainActivity extends ComponentActivity {
                     if (wide && bmp.getWidth() > bmp.getHeight()) bmp = cropWide(bmp);
                     String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
                     if (keepOriginal && forApp == null) save(bmp, "LOOKS_" + stamp + "_original");
-                    if (using.digicam) bmp = shrink(bmp, 1600); // ~2 megapixels, like a 1999 camera
-                    Bitmap done = Processor.apply(bmp, using, denoise);
+                    Engine.Img img = Processor.pixels(bmp);
+                    if (portrait) blurBackground(bmp, img);
                     bmp.recycle();
-                    if (using.digicam) dateStamp(done);
+                    Bitmap done = Processor.apply(img, using, denoise);
                     if (forApp != null) {
                         returnPhoto(done, appOut);
                         return;
@@ -948,24 +1036,37 @@ public class MainActivity extends ComponentActivity {
         return r;
     }
 
-    /** Orange LCD-style date in the corner, like old digital cameras printed. */
-    private static void dateStamp(Bitmap b) {
-        Bitmap m = b.isMutable() ? b : null;
-        if (m == null) return;
-        android.graphics.Canvas c = new android.graphics.Canvas(m);
-        String text = new SimpleDateFormat("''yy MM dd", Locale.US).format(new Date());
-        float size = Math.min(b.getWidth(), b.getHeight()) * 0.045f;
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        p.setTypeface(android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD));
-        p.setTextSize(size);
-        p.setTextAlign(Paint.Align.RIGHT);
-        float x = b.getWidth() - size * 1.2f, y = b.getHeight() - size * 1.1f;
-        p.setColor(0xAAFF5A1F);
-        p.setMaskFilter(new android.graphics.BlurMaskFilter(size * 0.25f, android.graphics.BlurMaskFilter.Blur.NORMAL));
-        c.drawText(text, x, y, p);
-        p.setMaskFilter(null);
-        p.setColor(0xFFFF9A3C);
-        c.drawText(text, x, y, p);
+    /**
+     * Portrait mode: finds the person (on the phone, no internet) and blurs everything behind them like a
+     * big-aperture lens. If nobody is found the photo is left sharp.
+     */
+    private static void blurBackground(Bitmap bmp, Engine.Img img) {
+        Segmenter seg = null;
+        try {
+            int w = bmp.getWidth(), h = bmp.getHeight(), m = Math.max(w, h);
+            float s = Math.min(1f, 720f / m);
+            Bitmap small = Bitmap.createScaledBitmap(bmp, Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)), true);
+            seg = Segmentation.getClient(new SelfieSegmenterOptions.Builder()
+                    .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE).build());
+            SegmentationMask mask = Tasks.await(seg.process(InputImage.fromBitmap(small, 0)));
+            int mw = mask.getWidth(), mh = mask.getHeight();
+            java.nio.ByteBuffer buf = mask.getBuffer();
+            buf.rewind();
+            buf.order(java.nio.ByteOrder.nativeOrder());
+            float[] conf = new float[mw * mh];
+            int person = 0;
+            for (int i = 0; i < conf.length; i++) {
+                conf[i] = buf.getFloat();
+                if (conf[i] > 0.5f) person++;
+            }
+            if (small != bmp) small.recycle();
+            if (person < conf.length * 0.02f) return; // nobody in the picture
+            Engine.portrait(img, conf, mw, mh, 1f);
+        } catch (Throwable ignored) {
+            // Leave the photo sharp rather than failing the shot.
+        } finally {
+            if (seg != null) seg.close();
+        }
     }
 
     /** Another app asked for a photo: hand it back and close. */

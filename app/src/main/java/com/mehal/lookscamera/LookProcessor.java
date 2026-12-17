@@ -206,7 +206,8 @@ final class LookProcessor implements SurfaceProcessor, SurfaceTexture.OnFrameAva
         makeCurrent(o.egl);
 
         float glow = 0.55f * l.f(10);
-        if (glow > 0) {
+        float hal = l.halation;
+        if (glow > 0 || hal > 0) {
             ensureFbo(o);
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, o.fbo);
             GLES20.glViewport(0, 0, o.fw, o.fh);
@@ -226,7 +227,7 @@ final class LookProcessor implements SurfaceProcessor, SurfaceTexture.OnFrameAva
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, curveTex);
         GLES20.glUniform1i(loc(p, "sCurve"), 1);
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, glow > 0 ? o.fboTex : curveTex);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, (glow > 0 || hal > 0) ? o.fboTex : curveTex);
         GLES20.glUniform1i(loc(p, "sSmall"), 2);
 
         GLES20.glUniformMatrix4fv(loc(p, "uTex"), 1, false, m, 0);
@@ -236,7 +237,7 @@ final class LookProcessor implements SurfaceProcessor, SurfaceTexture.OnFrameAva
 
         float wrm = l.f(6), tnt = l.f(7);
         boolean mono = l.mono;
-        GLES20.glUniform1f(loc(p, "uExp"), (float) Math.pow(2, l.f(0)));
+        GLES20.glUniform1f(loc(p, "uExp"), (float) Math.pow(2, l.f(0)) * Engine.BRIGHT);
         GLES20.glUniform1f(loc(p, "uSat"), 1 + l.f(4));
         GLES20.glUniform1f(loc(p, "uVib"), l.f(5));
         GLES20.glUniform3f(loc(p, "uGain"), mono ? 1 : 1 + 0.10f * wrm, mono ? 1 : 1 - 0.08f * tnt, mono ? 1 : 1 - 0.10f * wrm);
@@ -249,6 +250,15 @@ final class LookProcessor implements SurfaceProcessor, SurfaceTexture.OnFrameAva
         GLES20.glUniform1f(loc(p, "uMono"), mono ? 1 : 0);
         GLES20.glUniform1f(loc(p, "uDenoise"), denoise ? 1 : 0);
         GLES20.glUniform1f(loc(p, "uTime"), (frames % 997) * 0.37f);
+        float[] x = l.mix != null && !mono ? l.mix : new float[]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+        // GL wants column-major: pass the transpose of our row-major matrix.
+        GLES20.glUniformMatrix3fv(loc(p, "uMix"), 1, false, new float[]{x[0], x[3], x[6], x[1], x[4], x[7], x[2], x[5], x[8]}, 0);
+        GLES20.glUniform3f(loc(p, "uShT"), l.shadowTint[0] * 4, l.shadowTint[1] * 4, l.shadowTint[2] * 4);
+        GLES20.glUniform3f(loc(p, "uHiT"), l.highTint[0] * 4, l.highTint[1] * 4, l.highTint[2] * 4);
+        GLES20.glUniform1f(loc(p, "uClip"), l.clip > 0 ? 1f / (1f - l.clip) : 1f);
+        GLES20.glUniform1f(loc(p, "uFlash"), l.flash);
+        GLES20.glUniform1f(loc(p, "uHal"), hal);
+        GLES20.glUniform1f(loc(p, "uChroma"), l.chroma);
         drawQuad(p);
 
         EGLExt.eglPresentationTimeANDROID(dpy, o.egl, ts);
@@ -419,20 +429,26 @@ final class LookProcessor implements SurfaceProcessor, SurfaceTexture.OnFrameAva
             "uniform vec2 uPx, uSmallPx;\n" +
             "uniform vec3 uGain;\n" +
             "uniform float uExp, uSat, uVib, uFade, uSharp, uGlow, uVig, uGrain, uMono, uTime, uDenoise;\n" +
+            "uniform mat3 uMix;\n" +
+            "uniform vec3 uShT, uHiT;\n" +
+            "uniform float uClip, uFlash, uHal, uChroma;\n" +
             "varying vec2 vPos;\n" +
             "const vec3 LUM = vec3(0.2126, 0.7152, 0.0722);\n" +
             "vec3 tap(vec2 p) { return texture2D(sTex, (uTex * vec4(p, 0.0, 1.0)).xy).rgb; }\n" +
-            "vec3 grade(vec3 c) {\n" +
-            "  c = max(c, 0.0) * uExp;\n" +
+            "vec3 grade(vec3 c, float gain) {\n" +
+            "  c = max(c, 0.0) * uExp * gain;\n" +
             "  float l = dot(c, LUM);\n" +
             "  float nl = texture2D(sCurve, vec2(clamp(l, 0.0, 1.0) * (1023.0 / 1024.0) + 0.5 / 1024.0, 0.5)).r;\n" +
             "  c *= (l > 0.002) ? nl / l : 1.0;\n" +
             "  l = nl;\n" +
+            "  c *= uClip; l *= uClip;\n" +
             "  if (uMono > 0.5) return vec3(l);\n" +
             "  float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));\n" +
             "  float s = mx > 0.0 ? (mx - mn) / mx : 0.0;\n" +
             "  float amt = uSat * (1.0 + uVib * 0.7 * (1.0 - s));\n" +
-            "  return (vec3(l) + (c - vec3(l)) * amt) * uGain;\n" +
+            "  c = (uMix * (vec3(l) + (c - vec3(l)) * amt)) * uGain;\n" +
+            "  float ll = clamp(l, 0.0, 1.0);\n" +
+            "  return c + uShT * (1.0 - ll) * (1.0 - ll) + uHiT * ll * ll;\n" +
             "}\n" +
             "void main() {\n" +
             "  vec3 c = tap(vPos);\n" +
@@ -455,12 +471,24 @@ final class LookProcessor implements SurfaceProcessor, SurfaceTexture.OnFrameAva
             "            + tap(vPos + vec2(0.0, uPx.y)) + tap(vPos - vec2(0.0, uPx.y))) * 0.25;\n" +
             "    c = c + uSharp * (c - n);\n" +
             "  }\n" +
-            "  c = clamp(grade(c), 0.0, 1.0);\n" +
+            "  float fl = 1.0;\n" +
+            "  if (uFlash > 0.0) { vec2 q = vPos - 0.5; fl = (1.0 + 0.12 * uFlash) * (1.0 - 0.85 * uFlash * sqrt(dot(q, q) * 2.0)); }\n" +
+            "  c = clamp(grade(c, fl), 0.0, 1.0);\n" +
+            "  if (uGlow > 0.0 || uHal > 0.0) {\n" +
+            "    vec3 b = vec3(0.0);\n" +
+            "    for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++)\n" +
+            "      b += texture2D(sSmall, vPos + vec2(float(i), float(j)) * uSmallPx * 1.6).rgb;\n" +
+            "    b = clamp(grade(b / 9.0, fl), 0.0, 1.0);\n" +
+            "    if (uHal > 0.0) {\n" +
+            "      float hv = min(1.0, clamp((dot(b, LUM) - 0.58) / 0.30, 0.0, 1.0) * uHal * 1.6);\n" +
+            "      c = 1.0 - (1.0 - c) * (1.0 - hv * vec3(0.95, 0.28, 0.10));\n" +
+            "    }\n" +
+            "  }\n" +
             "  if (uGlow > 0.0) {\n" +
             "    vec3 b = vec3(0.0);\n" +
             "    for (int i = -1; i <= 1; i++) for (int j = -1; j <= 1; j++)\n" +
             "      b += texture2D(sSmall, vPos + vec2(float(i), float(j)) * uSmallPx).rgb;\n" +
-            "    b = clamp(grade(b / 9.0), 0.0, 1.0);\n" +
+            "    b = clamp(grade(b / 9.0, fl), 0.0, 1.0);\n" +
             "    float t = clamp((dot(b, LUM) - 0.45) / 0.55, 0.0, 1.0);\n" +
             "    float w = uGlow * t * t * (3.0 - 2.0 * t);\n" +
             "    c = 1.0 - (1.0 - c) * (1.0 - b * w);\n" +
@@ -474,6 +502,13 @@ final class LookProcessor implements SurfaceProcessor, SurfaceTexture.OnFrameAva
             "  if (uGrain > 0.0) {\n" +
             "    float r = fract(sin(dot(vPos * 1000.0 + uTime, vec2(12.9898, 78.233))) * 43758.5453);\n" +
             "    c += (r - 0.5) * uGrain * 2.5;\n" +
+            "  }\n" +
+            "  if (uChroma > 0.0) {\n" +
+            "    vec2 cell = floor(gl_FragCoord.xy / 3.0) + uTime;\n" +
+            "    float n1 = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);\n" +
+            "    float n2 = fract(sin(dot(cell, vec2(39.3468, 11.135))) * 24634.6345);\n" +
+            "    float sh = 1.2 - min(1.0, dot(c, LUM));\n" +
+            "    c += vec3(n1 - 0.5, (n1 + n2 - 1.0) * 0.25, n2 - 0.5) * uChroma * sh;\n" +
             "  }\n" +
             "  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n" +
             "}\n";
