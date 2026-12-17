@@ -138,6 +138,7 @@ public class MainActivity extends ComponentActivity {
     private SeekBar strengthBar;
     /** Set when another app opened this camera to take one photo or video for it. */
     private String captureAction;
+    private final Updater updater = new Updater(this);
     private Uri captureOut;
     private Uri lastPhoto;
     private int rotation = Surface.ROTATION_0;
@@ -266,6 +267,14 @@ public class MainActivity extends ComponentActivity {
 
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera();
         else requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1);
+        // Offer a newer version from GitHub (not when another app just wants a quick photo).
+        if (captureAction == null) updater.check();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updater.resume();
     }
 
     @Override

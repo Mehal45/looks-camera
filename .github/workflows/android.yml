@@ -33,7 +33,10 @@ jobs:
           KEYSTORE_FILE="$RUNNER_TEMP/release.jks" gradle :app:assembleRelease --no-daemon
 
       - name: Name the APK
-        run: cp app/build/outputs/apk/release/app-release.apk LooksCamera.apk
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk LooksCamera.apk
+          # The app reads this to know when a newer version exists.
+          echo "${{ github.run_number }}" > version.txt
 
       - uses: actions/upload-artifact@v4
         with:
@@ -45,5 +48,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest LooksCamera.apk --title "Looks Camera (latest)" \
+          gh release create latest LooksCamera.apk version.txt --title "Looks Camera (latest)" \
             --notes "Version 1.0.${{ github.run_number }}. On your Android phone: tap LooksCamera.apk below to download it, open it, then tap Install (and Install anyway if a warning appears)."
