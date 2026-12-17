@@ -154,10 +154,10 @@ final class Look {
                     .split(-0.020f, 0.012f, 0.040f, 0.020f, 0.010f, -0.010f)
                     .flash(0.55f).soften(0.45f).clip(0.10f),
             new Look("digicam", "Old Digicam", "2000s CCD point-and-shoot: blown-out flash look, punchy reds, cool cast, crunchy JPEG, orange date.", false,
-                    -4, 30, 0, -22, 30, 0, -12, 4, 0, 60, 0, 0, 0)
+                    -4, 30, 0, -22, 30, 0, -12, 4, 0, 30, 0, 0, 30)
                     .mix(1.12f, -0.08f, -0.04f, -0.03f, 1.05f, -0.02f, 0.00f, -0.02f, 1.02f)
                     .split(0.000f, 0.000f, 0.030f, 0.000f, 0.005f, 0.020f)
-                    .flash(0.55f).clip(0.12f).chroma(0.07f).jpeg(38).maxSide(2048).stamp(),
+                    .flash(0.55f).clip(0.12f).chroma(0.16f).soften(0.55f).jpeg(34).maxSide(1800).stamp(),
             new Look("mono", "Mono", "Soft black and white with gentle contrast.", true,
                     -8, 12, -30, 6, 0, 0, 0, 0, 8, -10, 20, 15, 10),
     };

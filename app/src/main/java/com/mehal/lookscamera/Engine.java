@@ -49,6 +49,7 @@ final class Engine {
         int[] dst = grade(src, w, h, look);
         dst = glowAndHalation(dst, w, h, look);
         dst = sharpenOrSoften(dst, w, h, look);
+        dst = noise(dst, w, h, look); // after the lens blur: grain/sensor noise is never blurred by the lens
         if (look.jpeg > 0 && jpeg != null) dst = jpeg.crush(dst, w, h, look.jpeg);
         Img out = new Img(dst, w, h);
         if (look.stamp && date != null) stamp(out, date);
@@ -130,18 +131,6 @@ final class Engine {
                     if (vig != 0) {
                         float m = 1 - vig * d * d * 1.4f;
                         r *= m; g *= m; b *= m;
-                    }
-                    if (grain != 0) {
-                        float n = (float) rnd.nextGaussian() * grain;
-                        r += n; g += n; b += n;
-                    }
-                    if (chroma != 0) {
-                        // Blotchy colour noise in 3x3 blocks, strongest in the shadows (small CCD sensor).
-                        int hb = hash((x / 3) * 73856093 ^ (y / 3) * 19349663);
-                        float sh = 1.2f - Math.min(1f, l);
-                        r += (((hb & 255) / 255f) - 0.5f) * chroma * sh;
-                        b += ((((hb >> 8) & 255) / 255f) - 0.5f) * chroma * sh;
-                        g += ((((hb >> 16) & 255) / 255f) - 0.5f) * chroma * 0.5f * sh;
                     }
                     dst[i] = 0xFF000000 | (clamp(r) << 16) | (clamp(g) << 8) | clamp(b);
                 }
@@ -295,6 +284,40 @@ final class Engine {
         return cur;
     }
 
+    // ------------------------------------------------------------------ grain and sensor noise
+
+    private static int[] noise(int[] px, int w, int h, Look look) throws Exception {
+        final float grain = 0.06f * look.f(GRN);
+        final float chroma = look.chroma;
+        if (grain == 0 && chroma == 0) return px;
+        final int[] out = new int[px.length];
+        parallelRows(h, (y0, y1) -> {
+            Random rnd = new Random(y0 * 7919L + 17);
+            for (int y = y0; y < y1; y++) {
+                for (int x = 0, i = y * w; x < w; x++, i++) {
+                    int c = px[i];
+                    float r = ((c >> 16) & 255) / 255f, g = ((c >> 8) & 255) / 255f, b = (c & 255) / 255f;
+                    float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    if (grain != 0) {
+                        // Strongest in the mid-tones and shadows, fading in bright highlights.
+                        float n = (float) rnd.nextGaussian() * grain * (1.15f - 0.6f * l);
+                        r += n; g += n; b += n;
+                    }
+                    if (chroma != 0) {
+                        // Blotchy colour noise in 3x3 blocks, strongest in the shadows (small CCD sensor).
+                        int hb = hash((x / 3) * 73856093 ^ (y / 3) * 19349663);
+                        float sh = 1.2f - Math.min(1f, l);
+                        r += (((hb & 255) / 255f) - 0.5f) * chroma * sh;
+                        b += ((((hb >> 8) & 255) / 255f) - 0.5f) * chroma * sh;
+                        g += ((((hb >> 16) & 255) / 255f) - 0.5f) * chroma * 0.5f * sh;
+                    }
+                    out[i] = 0xFF000000 | (clamp(r) << 16) | (clamp(g) << 8) | clamp(b);
+                }
+            }
+        });
+        return out;
+    }
+
     // ------------------------------------------------------------------ noise clean-up
 
     /**
@@ -350,62 +373,175 @@ final class Engine {
     // ------------------------------------------------------------------ portrait background blur
 
     /**
-     * Blurs the background behind a person like a big-aperture lens. {@code mask} is the person's confidence
-     * (0..1) at mw x mh. Bright spots in the background bloom into soft discs (bokeh).
+     * Blurs the background behind a person like a real big-aperture lens. {@code mask} is the person's
+     * confidence (0..1) at mw x mh.
+     * <ul>
+     * <li>Blur grows with estimated depth: just behind the person it is light, far away it is stronger, and the
+     * ground near their feet stays close to sharp (same distance from the camera as they are).</li>
+     * <li>The person's colours are left out of the background blur, so there is no glow/halo around them.</li>
+     * <li>Bright spots spread into soft discs (bokeh), as they do through a lens.</li>
+     * </ul>
      */
     static void portrait(Img img, float[] mask, int mw, int mh, float amount) throws Exception {
         final int w = img.w, h = img.h;
-        final int f = Math.max(1, Math.max(w, h) / 480);
+        // Work at ~1300 px: detailed enough that the blur never looks blocky, fast enough for a phone.
+        final int f = Math.max(1, Math.round(Math.max(w, h) / 1300f));
         final int sw = Math.max(1, w / f), sh = Math.max(1, h / f);
-        // Blur in a brighter-weighted space so highlights spread into bokeh discs.
+        final int n = sw * sh;
         int[] small = downsample(img.px, w, h, f, sw, sh);
-        float[] lin = new float[small.length * 3];
-        for (int i = 0; i < small.length; i++) {
-            int c = small[i];
-            for (int k = 0; k < 3; k++) {
-                float v = ((c >> (16 - 8 * k)) & 255) / 255f;
-                lin[i * 3 + k] = v * v * v;
+
+        // Person mask at working size.
+        final float[] m = new float[n];
+        for (int y = 0; y < sh; y++) {
+            float my = Math.min(mh - 1f, Math.max(0f, (y + 0.5f) * mh / sh - 0.5f));
+            for (int x = 0; x < sw; x++) {
+                float mx = Math.min(mw - 1f, Math.max(0f, (x + 0.5f) * mw / sw - 0.5f));
+                m[y * sw + x] = bilF(mask, mw, mh, mx, my);
             }
         }
-        int rad = Math.max(2, Math.round(Math.max(sw, sh) / 90f * amount));
-        for (int pass = 0; pass < 3; pass++) lin = boxBlurF(lin, sw, sh, rad);
-        final int[] blur = new int[small.length];
-        for (int i = 0; i < small.length; i++) {
-            int r = clamp((float) Math.cbrt(lin[i * 3])), g = clamp((float) Math.cbrt(lin[i * 3 + 1])), b = clamp((float) Math.cbrt(lin[i * 3 + 2]));
-            blur[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+        int person = 0, bottom = -1;
+        for (int y = 0; y < sh; y++) {
+            int cnt = 0;
+            for (int x = 0; x < sw; x++) if (m[y * sw + x] > 0.5f) cnt++;
+            person += cnt;
+            if (cnt > sw / 100) bottom = y;
         }
-        // Soften the mask edge a little so hair blends.
-        float[] m = boxBlurF1(mask, mw, mh, Math.max(1, mw / 160));
-        final float[] fm = m;
+        if (person < n * 0.01f) return; // nobody found: leave the photo sharp
+
+        // --- Depth guess: distance from the person, sky/far rows more, floor near the feet less.
+        float[] dist = distanceFrom(m, sw, sh);
+        final float diag = (float) Math.sqrt(sw * (double) sw + sh * (double) sh);
+        final float[] depth = new float[n];
+        final boolean feetVisible = bottom >= 0 && bottom < sh - sh / 20;
+        for (int y = 0; y < sh; y++) {
+            float up = 1f - y / (float) sh; // higher in the frame is usually further away
+            for (int x = 0; x < sw; x++) {
+                int i = y * sw + x;
+                float d = Math.min(1f, dist[i] / (diag * 0.30f));
+                float v = 0.38f + 0.47f * (float) Math.sqrt(d) + 0.15f * up;
+                if (feetVisible && y > bottom - sh / 30) {
+                    // Floor at the person's feet is in the focus plane; it gets nearer (blurrier) towards the camera.
+                    float t = (y - (bottom - sh / 30f)) / Math.max(1f, sh - (bottom - sh / 30f));
+                    float floor = 0.10f + 0.55f * t + 0.35f * d;
+                    v = Math.min(v, floor);
+                }
+                depth[i] = Math.min(1f, Math.max(0f, v));
+            }
+        }
+        float[] depthSmooth = boxBlurF1(boxBlurF1(depth, sw, sh, Math.max(2, sw / 60)), sw, sh, Math.max(2, sw / 60));
+
+        // --- Three blur strengths of the background only (person weighted out), in a highlight-boosted space.
+        float[] lin = new float[n * 4];
+        for (int i = 0; i < n; i++) {
+            int c = small[i];
+            float wgt = 1f - Math.min(1f, Math.max(0f, (m[i] - 0.2f) / 0.5f));
+            for (int k = 0; k < 3; k++) {
+                float v = ((c >> (16 - 8 * k)) & 255) / 255f;
+                lin[i * 4 + k] = v * v * v * wgt;
+            }
+            lin[i * 4 + 3] = wgt;
+        }
+        final float rMax = Math.max(sw, sh) / 140f * amount; // ~10 px at 1300 wide: soft but believable
+        final int[][] levels = new int[3][];
+        final float[] radii = {rMax * 0.30f, rMax * 0.62f, rMax};
+        for (int L = 0; L < 3; L++) {
+            // Three box passes give a smooth, round-looking blur.
+            int r = Math.max(1, Math.round(radii[L] / 1.5f));
+            float[] cur = lin;
+            for (int p = 0; p < 3; p++) cur = boxBlurF(cur, sw, sh, r, 4);
+            int[] out = new int[n];
+            for (int i = 0; i < n; i++) {
+                float wt = cur[i * 4 + 3];
+                int c;
+                if (wt < 0.02f) {
+                    c = small[i]; // fully surrounded by the person: nothing behind to show
+                } else {
+                    int r8 = clamp((float) Math.cbrt(cur[i * 4] / wt));
+                    int g8 = clamp((float) Math.cbrt(cur[i * 4 + 1] / wt));
+                    int b8 = clamp((float) Math.cbrt(cur[i * 4 + 2] / wt));
+                    c = 0xFF000000 | (r8 << 16) | (g8 << 8) | b8;
+                }
+                out[i] = c;
+            }
+            levels[L] = out;
+        }
+
+        // --- Put it together at full resolution.
         final int[] px = img.px;
+        final float[] dS = depthSmooth;
         parallelRows(h, (y0, y1) -> {
             for (int y = y0; y < y1; y++) {
                 float fy = Math.min(sh - 1f, Math.max(0f, (y + 0.5f) / f - 0.5f));
                 int ya = (int) fy, yb = Math.min(sh - 1, ya + 1);
                 float ty = fy - ya;
                 float my = Math.min(mh - 1f, Math.max(0f, (y + 0.5f) * mh / h - 0.5f));
-                int mya = (int) my, myb = Math.min(mh - 1, mya + 1);
-                float mty = my - mya;
                 for (int x = 0, i = y * w; x < w; x++, i++) {
                     float mx = Math.min(mw - 1f, Math.max(0f, (x + 0.5f) * mw / w - 0.5f));
-                    int mxa = (int) mx, mxb = Math.min(mw - 1, mxa + 1);
-                    float mtx = mx - mxa;
-                    float a = fm[mya * mw + mxa] + (fm[mya * mw + mxb] - fm[mya * mw + mxa]) * mtx;
-                    float bq = fm[myb * mw + mxa] + (fm[myb * mw + mxb] - fm[myb * mw + mxa]) * mtx;
-                    float conf = a + (bq - a) * mty;
-                    float keep = Math.min(1f, Math.max(0f, (conf - 0.3f) / 0.4f));
+                    float conf = bilF(mask, mw, mh, mx, my);
+                    float keep = Math.min(1f, Math.max(0f, (conf - 0.35f) / 0.30f));
                     keep = keep * keep * (3 - 2 * keep);
                     if (keep >= 0.999f) continue;
                     float fx = Math.min(sw - 1f, Math.max(0f, (x + 0.5f) / f - 0.5f));
                     int xa = (int) fx, xb = Math.min(sw - 1, xa + 1);
                     float tx = fx - xa;
-                    int br = clamp(bil(blur, sw, xa, xb, ya, yb, tx, ty, 16));
-                    int bg = clamp(bil(blur, sw, xa, xb, ya, yb, tx, ty, 8));
-                    int bb = clamp(bil(blur, sw, xa, xb, ya, yb, tx, ty, 0));
-                    px[i] = lerpPx(0xFF000000 | (br << 16) | (bg << 8) | bb, px[i], keep);
+                    float d = bilF(dS, sw, sh, fx, fy) * 3f; // 0 = sharp .. 3 = strongest blur
+                    int bg;
+                    if (d <= 1f) {
+                        bg = lerpPx(px[i], bilPx(levels[0], sw, xa, xb, ya, yb, tx, ty), d);
+                    } else if (d <= 2f) {
+                        bg = lerpPx(bilPx(levels[0], sw, xa, xb, ya, yb, tx, ty), bilPx(levels[1], sw, xa, xb, ya, yb, tx, ty), d - 1f);
+                    } else {
+                        bg = lerpPx(bilPx(levels[1], sw, xa, xb, ya, yb, tx, ty), bilPx(levels[2], sw, xa, xb, ya, yb, tx, ty), d - 2f);
+                    }
+                    px[i] = lerpPx(bg, px[i], keep);
                 }
             }
         });
+    }
+
+    private static float bilF(float[] a, int w, int h, float x, float y) {
+        int xa = (int) x, ya = (int) y, xb = Math.min(w - 1, xa + 1), yb = Math.min(h - 1, ya + 1);
+        float tx = x - xa, ty = y - ya;
+        float top = a[ya * w + xa] + (a[ya * w + xb] - a[ya * w + xa]) * tx;
+        float bot = a[yb * w + xa] + (a[yb * w + xb] - a[yb * w + xa]) * tx;
+        return top + (bot - top) * ty;
+    }
+
+    private static int bilPx(int[] a, int sw, int xa, int xb, int ya, int yb, float tx, float ty) {
+        int r = clamp(bil(a, sw, xa, xb, ya, yb, tx, ty, 16));
+        int g = clamp(bil(a, sw, xa, xb, ya, yb, tx, ty, 8));
+        int b = clamp(bil(a, sw, xa, xb, ya, yb, tx, ty, 0));
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+
+    /** Approximate distance (in pixels) from each pixel to the nearest person pixel (two-pass chamfer). */
+    private static float[] distanceFrom(float[] m, int w, int h) {
+        final float INF = 1e9f, D1 = 1f, D2 = 1.4142f;
+        float[] d = new float[w * h];
+        for (int i = 0; i < d.length; i++) d[i] = m[i] > 0.5f ? 0 : INF;
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+            int i = y * w + x;
+            float v = d[i];
+            if (x > 0) v = Math.min(v, d[i - 1] + D1);
+            if (y > 0) {
+                v = Math.min(v, d[i - w] + D1);
+                if (x > 0) v = Math.min(v, d[i - w - 1] + D2);
+                if (x < w - 1) v = Math.min(v, d[i - w + 1] + D2);
+            }
+            d[i] = v;
+        }
+        for (int y = h - 1; y >= 0; y--) for (int x = w - 1; x >= 0; x--) {
+            int i = y * w + x;
+            float v = d[i];
+            if (x < w - 1) v = Math.min(v, d[i + 1] + D1);
+            if (y < h - 1) {
+                v = Math.min(v, d[i + w] + D1);
+                if (x < w - 1) v = Math.min(v, d[i + w + 1] + D2);
+                if (x > 0) v = Math.min(v, d[i + w - 1] + D2);
+            }
+            d[i] = v;
+        }
+        return d;
     }
 
     // ------------------------------------------------------------------ date stamp and frame
@@ -594,24 +730,24 @@ final class Engine {
         return px;
     }
 
-    /** Box blur on interleaved float RGB. */
-    private static float[] boxBlurF(float[] a, int w, int h, int r) {
+    /** Box blur on interleaved float channels (nc per pixel). */
+    private static float[] boxBlurF(float[] a, int w, int h, int r, int nc) {
         float[] tmp = new float[a.length], out = new float[a.length];
         float div = 2 * r + 1;
-        for (int y = 0; y < h; y++) for (int k = 0; k < 3; k++) {
+        for (int y = 0; y < h; y++) for (int k = 0; k < nc; k++) {
             float s = 0;
-            for (int i = -r; i <= r; i++) s += a[(y * w + Math.min(w - 1, Math.max(0, i))) * 3 + k];
+            for (int i = -r; i <= r; i++) s += a[(y * w + Math.min(w - 1, Math.max(0, i))) * nc + k];
             for (int x = 0; x < w; x++) {
-                tmp[(y * w + x) * 3 + k] = s / div;
-                s += a[(y * w + Math.min(w - 1, x + r + 1)) * 3 + k] - a[(y * w + Math.max(0, x - r)) * 3 + k];
+                tmp[(y * w + x) * nc + k] = s / div;
+                s += a[(y * w + Math.min(w - 1, x + r + 1)) * nc + k] - a[(y * w + Math.max(0, x - r)) * nc + k];
             }
         }
-        for (int x = 0; x < w; x++) for (int k = 0; k < 3; k++) {
+        for (int x = 0; x < w; x++) for (int k = 0; k < nc; k++) {
             float s = 0;
-            for (int i = -r; i <= r; i++) s += tmp[(Math.min(h - 1, Math.max(0, i)) * w + x) * 3 + k];
+            for (int i = -r; i <= r; i++) s += tmp[(Math.min(h - 1, Math.max(0, i)) * w + x) * nc + k];
             for (int y = 0; y < h; y++) {
-                out[(y * w + x) * 3 + k] = s / div;
-                s += tmp[(Math.min(h - 1, y + r + 1) * w + x) * 3 + k] - tmp[(Math.max(0, y - r) * w + x) * 3 + k];
+                out[(y * w + x) * nc + k] = s / div;
+                s += tmp[(Math.min(h - 1, y + r + 1) * w + x) * nc + k] - tmp[(Math.max(0, y - r) * w + x) * nc + k];
             }
         }
         return out;

@@ -89,6 +89,10 @@ import com.google.mlkit.vision.segmentation.Segmentation;
 import com.google.mlkit.vision.segmentation.SegmentationMask;
 import com.google.mlkit.vision.segmentation.Segmenter;
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions;
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation;
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentationResult;
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenter;
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions;
 
 public class MainActivity extends ComponentActivity {
     private static final float WIDE = 2.39f;
@@ -1050,29 +1054,61 @@ public class MainActivity extends ComponentActivity {
      * big-aperture lens. If nobody is found the photo is left sharp.
      */
     private static void blurBackground(Bitmap bmp, Engine.Img img) {
+        try {
+            int w = bmp.getWidth(), h = bmp.getHeight();
+            float s = Math.min(1f, 1280f / Math.max(w, h));
+            Bitmap small = Bitmap.createScaledBitmap(bmp, Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)), true);
+            int mw = small.getWidth(), mh = small.getHeight();
+            float[] conf = subjectMask(small);
+            if (conf == null) {
+                // Backup: the older, built-in person detector (lower detail).
+                int[] size = new int[2];
+                conf = selfieMask(small, size);
+                if (conf != null) { mw = size[0]; mh = size[1]; }
+            }
+            if (small != bmp) small.recycle();
+            if (conf != null) Engine.portrait(img, conf, mw, mh, 1f);
+        } catch (Throwable ignored) {
+            // Leave the photo sharp rather than failing the shot.
+        }
+    }
+
+    /** Google's detailed subject cut-out (Play services). Mask is the same size as the input. */
+    private static float[] subjectMask(Bitmap small) {
+        SubjectSegmenter seg = null;
+        try {
+            seg = SubjectSegmentation.getClient(new SubjectSegmenterOptions.Builder()
+                    .enableForegroundConfidenceMask().build());
+            SubjectSegmentationResult r = Tasks.await(seg.process(InputImage.fromBitmap(small, 0)));
+            java.nio.FloatBuffer fb = r.getForegroundConfidenceMask();
+            if (fb == null) return null;
+            fb.rewind();
+            float[] conf = new float[small.getWidth() * small.getHeight()];
+            fb.get(conf);
+            return conf;
+        } catch (Throwable e) {
+            return null;
+        } finally {
+            if (seg != null) seg.close();
+        }
+    }
+
+    private static float[] selfieMask(Bitmap small, int[] size) {
         Segmenter seg = null;
         try {
-            int w = bmp.getWidth(), h = bmp.getHeight(), m = Math.max(w, h);
-            float s = Math.min(1f, 720f / m);
-            Bitmap small = Bitmap.createScaledBitmap(bmp, Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s)), true);
             seg = Segmentation.getClient(new SelfieSegmenterOptions.Builder()
                     .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE).build());
             SegmentationMask mask = Tasks.await(seg.process(InputImage.fromBitmap(small, 0)));
-            int mw = mask.getWidth(), mh = mask.getHeight();
+            size[0] = mask.getWidth();
+            size[1] = mask.getHeight();
             java.nio.ByteBuffer buf = mask.getBuffer();
             buf.rewind();
             buf.order(java.nio.ByteOrder.nativeOrder());
-            float[] conf = new float[mw * mh];
-            int person = 0;
-            for (int i = 0; i < conf.length; i++) {
-                conf[i] = buf.getFloat();
-                if (conf[i] > 0.5f) person++;
-            }
-            if (small != bmp) small.recycle();
-            if (person < conf.length * 0.02f) return; // nobody in the picture
-            Engine.portrait(img, conf, mw, mh, 1f);
-        } catch (Throwable ignored) {
-            // Leave the photo sharp rather than failing the shot.
+            float[] conf = new float[size[0] * size[1]];
+            for (int i = 0; i < conf.length; i++) conf[i] = buf.getFloat();
+            return conf;
+        } catch (Throwable e) {
+            return null;
         } finally {
             if (seg != null) seg.close();
         }
