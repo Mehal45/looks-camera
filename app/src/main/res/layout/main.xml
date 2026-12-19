@@ -282,7 +282,7 @@
                 android:orientation="horizontal">
 
                 <TextView
-                    android:id="@+id/panelTitle"
+                    android:text="Camera settings"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
@@ -295,31 +295,6 @@
                     style="@style/TopButton"
                     android:text="DONE" />
             </LinearLayout>
-
-            <TextView
-                android:id="@+id/panelAbout"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:layout_marginBottom="14dp"
-                android:textColor="#9A9A9A"
-                android:textSize="14sp" />
-
-            <LinearLayout
-                android:id="@+id/sliders"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical" />
-
-            <TextView
-                android:id="@+id/reset"
-                style="@style/TopButton"
-                android:layout_marginTop="10dp"
-                android:text="RESET THIS LOOK" />
-
-            <TextView
-                style="@style/Section"
-                android:text="CAMERA" />
 
             <TextView
                 android:id="@+id/evLabel"
@@ -368,9 +343,34 @@
                 android:text="Also save the unedited photo" />
 
             <TextView
-                style="@style/Hint"
-                android:layout_marginTop="14dp"
-                android:text="The phone's own sharpening and scene/AI modes are switched off. The look is applied live to the viewfinder and to videos, and photos are developed at full quality after each shot." />
+                android:id="@+id/panelTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingTop="34dp"
+                android:textColor="#FFFFFF"
+                android:textSize="22sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/panelAbout"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:layout_marginBottom="14dp"
+                android:textColor="#9A9A9A"
+                android:textSize="14sp" />
+
+            <LinearLayout
+                android:id="@+id/sliders"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+
+            <TextView
+                android:id="@+id/reset"
+                style="@style/TopButton"
+                android:layout_marginTop="10dp"
+                android:text="RESET THIS LOOK" />
         </LinearLayout>
     </ScrollView>
 </FrameLayout>

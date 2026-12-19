@@ -544,6 +544,104 @@ final class Engine {
         return d;
     }
 
+    // ------------------------------------------------------------------ colours of one shot onto another
+
+    /**
+     * Gives {@code img} (the phone's own portrait shot) the tones and colours of {@code ref} (the same scene shot
+     * the way this app normally does). Only overall colour is taken, so small hand movement between the shots is
+     * fine. Returns false and changes nothing when the two pictures don't show the same scene.
+     */
+    static boolean matchColours(Img img, Img ref) throws Exception {
+        final int tw = 96, th = Math.max(8, Math.round(96f * img.h / img.w));
+        int[] a = boxBlur(resize(img, tw, th).px, tw, th, 1);
+        int[] b = boxBlur(resize(ref, tw, th).px, tw, th, 1);
+
+        // Line the two up (a few small pixels of hand movement) and check that it is the same scene.
+        int bx = 0, by = 0;
+        float bestC = -1;
+        for (int dy = -6; dy <= 6; dy++) for (int dx = -6; dx <= 6; dx++) {
+            float c = correlation(a, b, tw, th, dx, dy);
+            if (c > bestC) { bestC = c; bx = dx; by = dy; }
+        }
+        if (bestC < 0.75f) return false;
+
+        // The area both pictures share.
+        int x0 = Math.max(0, -bx), x1 = Math.min(tw, tw - bx), y0 = Math.max(0, -by), y1 = Math.min(th, th - by);
+        int n = (x1 - x0) * (y1 - y0);
+        int[] pa = new int[n], pb = new int[n];
+        for (int y = y0, i = 0; y < y1; y++) for (int x = x0; x < x1; x++, i++) {
+            pa[i] = a[y * tw + x];
+            pb[i] = b[(y + by) * tw + x + bx];
+        }
+
+        // One smooth curve per channel: exposure, contrast and white balance.
+        final float[][] curve = new float[3][];
+        for (int k = 0; k < 3; k++) curve[k] = matchCurve(pa, pb, 16 - 8 * k);
+
+        // Then how colourful it is.
+        double sa = 0, sb = 0;
+        for (int i = 0; i < n; i++) {
+            float r = curve[0][(pa[i] >> 16) & 255], g = curve[1][(pa[i] >> 8) & 255], bl = curve[2][pa[i] & 255];
+            sa += Math.max(r, Math.max(g, bl)) - Math.min(r, Math.min(g, bl));
+            int r2 = (pb[i] >> 16) & 255, g2 = (pb[i] >> 8) & 255, b2 = pb[i] & 255;
+            sb += Math.max(r2, Math.max(g2, b2)) - Math.min(r2, Math.min(g2, b2));
+        }
+        final float sat = sa < n * 2.0 ? 1f : (float) Math.min(1.35, Math.max(0.7, sb / sa));
+
+        final int[] px = img.px;
+        final int w = img.w;
+        parallelRows(img.h, (ya, yb) -> {
+            for (int i = ya * w; i < yb * w; i++) {
+                int c = px[i];
+                float r = curve[0][(c >> 16) & 255], g = curve[1][(c >> 8) & 255], bl = curve[2][c & 255];
+                float l = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
+                px[i] = 0xFF000000 | (clamp255(l + (r - l) * sat) << 16) | (clamp255(l + (g - l) * sat) << 8)
+                        | clamp255(l + (bl - l) * sat);
+            }
+        });
+        return true;
+    }
+
+    private static float correlation(int[] a, int[] b, int w, int h, int dx, int dy) {
+        double sa = 0, sb = 0, aa = 0, bb = 0, ab = 0;
+        int n = 0;
+        for (int y = Math.max(0, -dy); y < Math.min(h, h - dy); y++) {
+            for (int x = Math.max(0, -dx); x < Math.min(w, w - dx); x++) {
+                double p = luma(a[y * w + x]), q = luma(b[(y + dy) * w + x + dx]);
+                sa += p; sb += q; aa += p * p; bb += q * q; ab += p * q; n++;
+            }
+        }
+        double va = aa - sa * sa / n, vb = bb - sb * sb / n;
+        return va < 1 || vb < 1 ? 0 : (float) ((ab - sa * sb / n) / Math.sqrt(va * vb));
+    }
+
+    /** Smooth rising curve (0..255) that turns one channel's brightness distribution into the other's. */
+    private static float[] matchCurve(int[] a, int[] b, int shift) {
+        int n = a.length;
+        int[] va = new int[n], vb = new int[n];
+        for (int i = 0; i < n; i++) { va[i] = (a[i] >> shift) & 255; vb[i] = (b[i] >> shift) & 255; }
+        java.util.Arrays.sort(va);
+        java.util.Arrays.sort(vb);
+        // Average change at each brightness level that occurs in the picture.
+        float[] d = new float[256], wt = new float[256];
+        for (int i = 0; i < n; i++) { d[va[i]] += vb[i] - va[i]; wt[va[i]]++; }
+        wt[0] += n * 0.002f;       // black stays near black
+        wt[255] += n * 0.002f;                // white stays near white
+        float[] out = new float[256];
+        for (int v = 0; v < 256; v++) {
+            float s = 0, ws = 0;
+            for (int u = 0; u < 256; u++) {
+                float k = wt[u] == 0 ? 0 : (float) Math.exp(-(u - v) * (u - v) / (2f * 12 * 12)) + 1e-6f;
+                s += d[u] * k;
+                ws += wt[u] * k;
+            }
+            out[v] = v + s / ws;
+        }
+        // Keep it rising and gentle, so it can't cause banding.
+        for (int v = 1; v < 256; v++) out[v] = Math.min(out[v - 1] + 2.5f, Math.max(out[v - 1] + 0.15f, out[v]));
+        return out;
+    }
+
     // ------------------------------------------------------------------ date stamp and frame
 
     // 7-segment digits: bits a,b,c,d,e,f,g

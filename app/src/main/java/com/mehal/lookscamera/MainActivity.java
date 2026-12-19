@@ -83,7 +83,13 @@ import java.util.concurrent.Executors;
 
 import androidx.camera.extensions.ExtensionMode;
 import androidx.camera.extensions.ExtensionsManager;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.TotalCaptureResult;
+import androidx.core.util.Consumer;
+import androidx.lifecycle.Lifecycle;
 import com.google.android.gms.tasks.Tasks;
+import java.util.concurrent.atomic.AtomicBoolean;
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.segmentation.Segmentation;
 import com.google.mlkit.vision.segmentation.SegmentationMask;
@@ -111,10 +117,17 @@ public class MainActivity extends ComponentActivity {
     private ExtensionsManager extensions;
     /** True while the look is drawn live by the graphics chip (not in Night mode, which uses the phone's night processing). */
     private boolean effectActive;
+    /** Portrait is using the phone's own portrait blur right now. */
+    private boolean bokehActive;
+    private boolean bokehFailed;
+    /** Lens the portrait shot used, so the colour reference is framed the same. */
+    private Lens bokehLens;
+    /** Stabilization to ask for: 0 = preview+video (strongest), 1 = video only, 2 = optical only. */
+    private int stabTry;
+    private int stabMode = -1;
     private VideoCapture<Recorder> videoCap;
     private Recording recording;
     private CameraCharacteristicsHelper ch;
-    private String lastMime = "image/jpeg";
     private LinearLayout lensRow;
 
     /** One lens button: which camera to open and what zoom to set on it. */
@@ -207,6 +220,8 @@ public class MainActivity extends ComponentActivity {
         findViewById(R.id.strengthMore).setOnClickListener(v -> {
             strengthBox.setVisibility(View.GONE);
             openPanel();
+            View title = findViewById(R.id.panelTitle);
+            panel.post(() -> panel.scrollTo(0, title.getTop())); // straight to this look's sliders
         });
         findViewById(R.id.strengthReset).setOnClickListener(v -> strengthBar.setProgress(100));
 
@@ -229,12 +244,17 @@ public class MainActivity extends ComponentActivity {
         findViewById(R.id.flip).setOnClickListener(v -> {
             if (recording != null) return;
             front = !front;
+            stabTry = 0;
             bindCamera();
             updateNightButton();
         });
         flashBtn.setOnClickListener(v -> cycleFlash());
-        evBtn.setOnClickListener(v -> openPanel());
-        findViewById(R.id.settings).setOnClickListener(v -> openPanel());
+        View.OnClickListener openSettings = v -> {
+            openPanel();
+            panel.scrollTo(0, 0);
+        };
+        evBtn.setOnClickListener(openSettings);
+        findViewById(R.id.settings).setOnClickListener(openSettings);
         findViewById(R.id.done).setOnClickListener(v -> panel.setVisibility(View.GONE));
         findViewById(R.id.reset).setOnClickListener(v -> {
             Look.reset(prefs, look.id);
@@ -243,9 +263,8 @@ public class MainActivity extends ComponentActivity {
             applyPreviewLook();
         });
         thumb.setOnClickListener(v -> {
-            if (lastPhoto == null) return;
-            startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(lastPhoto, lastMime)
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+            if (recording != null || captureAction != null) return;
+            startActivity(new Intent(this, GalleryActivity.class));
         });
         setupGestures();
         thumb.setClipToOutline(true);
@@ -279,6 +298,24 @@ public class MainActivity extends ComponentActivity {
     protected void onResume() {
         super.onResume();
         updater.resume();
+        // Corner picture: the newest photo or video (also after deleting some in the gallery).
+        worker.execute(() -> {
+            Bitmap th = null;
+            Uri newest = null;
+            try {
+                List<GalleryActivity.Item> items = GalleryActivity.load(this);
+                if (!items.isEmpty()) {
+                    newest = items.get(0).uri;
+                    th = getContentResolver().loadThumbnail(newest, new Size(160, 160), null);
+                }
+            } catch (Exception ignored) {}
+            final Bitmap b = th;
+            final Uri u = newest;
+            ui.post(() -> {
+                lastPhoto = u;
+                thumb.setImageBitmap(b);
+            });
+        });
     }
 
     @Override
@@ -301,6 +338,7 @@ public class MainActivity extends ComponentActivity {
                     try {
                         extensions = ef.get();
                         updateNightButton();
+                        if (!videoMode && kind == KIND_PORTRAIT) bindCamera(); // now the phone's own blur can be used
                     } catch (Exception ignored) {}
                 }, getMainExecutor());
             } catch (Exception e) {
@@ -311,6 +349,12 @@ public class MainActivity extends ComponentActivity {
 
     @OptIn(markerClass = ExperimentalCamera2Interop.class)
     private void bindCamera() {
+        bindCamera(false);
+    }
+
+    /** @param reference bind Portrait's plain camera for a moment, to shoot the colour reference */
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private void bindCamera(boolean reference) {
         if (provider == null) return;
         CameraSelector facing = front ? CameraSelector.DEFAULT_FRONT_CAMERA : CameraSelector.DEFAULT_BACK_CAMERA;
         List<CameraInfo> infos;
@@ -327,25 +371,38 @@ public class MainActivity extends ComponentActivity {
         buildLenses(infos);
         lensIdx = Math.max(0, Math.min(lenses.size() - 1, prefs.getInt(front ? "lensF" : "lensB", defaultLens())));
         final boolean macro = !videoMode && kind == KIND_MACRO;
-        final Lens lens = macro ? macroLens(infos) : lenses.get(lensIdx);
+        Lens pick = macro ? macroLens(infos) : lenses.get(lensIdx);
+        bokehActive = false;
+        boolean otherLens = false;
+        if (reference && bokehLens != null) {
+            otherLens = !bokehLens.cameraId.equals(pick.cameraId);
+            pick = bokehLens;
+        } else if (!videoMode && kind == KIND_PORTRAIT && !bokehFailed) {
+            // Portrait: the phone's own blur, on the chosen lens or else on any lens that offers it.
+            Lens b = findBokehLens(infos, pick);
+            if (b != null) {
+                otherLens = !b.cameraId.equals(pick.cameraId);
+                pick = bokehLens = b;
+                bokehActive = true;
+            }
+        }
+        final Lens lens = pick;
         CameraInfo chosen = infos.get(0);
         for (CameraInfo ci : infos) if (Camera2CameraInfo.from(ci).getCameraId().equals(lens.cameraId)) chosen = ci;
         final String chosenId = Camera2CameraInfo.from(chosen).getCameraId();
-        CameraSelector selector = new CameraSelector.Builder().addCameraFilter(list -> {
-            List<CameraInfo> out = new java.util.ArrayList<>();
-            for (CameraInfo ci : list) if (Camera2CameraInfo.from(ci).getCameraId().equals(chosenId)) out.add(ci);
-            return out;
-        }).build();
+        CameraSelector selector = only(chosenId);
         // Night: the phone's own multi-frame night processing (the look is still applied to the photo afterwards).
         final boolean night = !videoMode && kind == KIND_NIGHT && nightSupported(selector);
         if (night) selector = extensions.getExtensionEnabledCameraSelector(selector, ExtensionMode.NIGHT);
+        if (bokehActive) selector = extensions.getExtensionEnabledCameraSelector(selector, ExtensionMode.BOKEH);
+        final boolean phoneProcessing = night || bokehActive;
         ch = new CameraCharacteristicsHelper(Camera2CameraInfo.from(chosen));
         showLenses();
-        if (macro) lensRow.setVisibility(View.GONE);
+        if (macro || otherLens) lensRow.setVisibility(View.GONE);
 
         ResolutionSelector res = new ResolutionSelector.Builder()
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                .setResolutionStrategy(new ResolutionStrategy(new Size(4032, 3024),
+                .setResolutionStrategy(new ResolutionStrategy(reference ? new Size(2016, 1512) : new Size(4032, 3024),
                         ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
                 .build();
 
@@ -359,7 +416,7 @@ public class MainActivity extends ComponentActivity {
                 .setTargetRotation(rotation);
         // Switch off the phone's own sharpening and keep its noise reduction light, so the app develops the photo.
         boolean dn = prefs.getBoolean("denoise", true);
-        if (!night) {
+        if (!phoneProcessing) {
             rawish(new Camera2Interop.Extender<>(pb), ch, dn);
             rawish(new Camera2Interop.Extender<>(cb), ch, dn);
         }
@@ -370,14 +427,24 @@ public class MainActivity extends ComponentActivity {
 
         // Stabilization (the S24's front camera has no optical stabilizer, so this is the electronic kind).
         stabSupported = false;
-        boolean wantStab = videoMode && prefs.getBoolean("stab", true);
-        boolean previewStab = false, videoStab = false;
-        try {
-            previewStab = Preview.getPreviewCapabilities(chosen).isStabilizationSupported();
-            videoStab = Recorder.getVideoCapabilities(chosen).isStabilizationSupported();
-        } catch (Exception ignored) {}
-        stabSupported = previewStab || videoStab;
-        if (wantStab && previewStab) pb.setPreviewStabilizationEnabled(true);
+        stabMode = -1;
+        final boolean wantStab = videoMode && prefs.getBoolean("stab", true);
+        boolean previewStab = ch.has(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES, STAB_PREVIEW);
+        boolean videoStab = ch.has(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
+        boolean optical = ch.has(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION,
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+        stabSupported = previewStab || videoStab || optical;
+        if (wantStab) {
+            if (stabTry == 0 && previewStab) stabMode = STAB_PREVIEW;
+            else if (stabTry <= 1 && videoStab) stabMode = CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON;
+            try {
+                if (stabMode == STAB_PREVIEW && Preview.getPreviewCapabilities(chosen).isStabilizationSupported()) {
+                    pb.setPreviewStabilizationEnabled(true);
+                }
+            } catch (Exception ignored) {}
+            if (stabMode != -1) watchStabilization(pb);
+        }
 
         Preview p = pb.build();
         p.setSurfaceProvider(preview.getSurfaceProvider());
@@ -387,12 +454,16 @@ public class MainActivity extends ComponentActivity {
         UseCaseGroup.Builder group = new UseCaseGroup.Builder().addUseCase(p);
         if (videoMode) {
             Recorder rec = new Recorder.Builder()
-                    .setQualitySelector(QualitySelector.from(Quality.UHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
+                    // Phones only promise stabilization up to 1080p; in 4K they may quietly leave it off.
+                    .setQualitySelector(QualitySelector.from(stabMode != -1 ? Quality.FHD : Quality.UHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
                     .build();
             VideoCapture.Builder<Recorder> vb = new VideoCapture.Builder<>(rec)
                     .setMirrorMode(front && prefs.getBoolean("mirror", true) ? MirrorMode.MIRROR_MODE_ON_FRONT_ONLY : MirrorMode.MIRROR_MODE_OFF)
                     .setTargetRotation(rotation);
-            if (wantStab && !previewStab && videoStab) vb.setVideoStabilizationEnabled(true);
+            try {
+                if (stabMode == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                        && Recorder.getVideoCapabilities(chosen).isStabilizationSupported()) vb.setVideoStabilizationEnabled(true);
+            } catch (Exception ignored) {}
             videoCap = vb.build();
             group.addUseCase(videoCap);
         } else {
@@ -400,7 +471,7 @@ public class MainActivity extends ComponentActivity {
             group.addUseCase(capture);
         }
         // The look, applied live on the graphics chip to the viewfinder (and to the video being recorded).
-        effectActive = !night && !glFailed && gl.isReady();
+        effectActive = !phoneProcessing && !glFailed && gl.isReady();
         if (effectActive) {
             int targets = videoMode ? (CameraEffect.PREVIEW | CameraEffect.VIDEO_CAPTURE) : CameraEffect.PREVIEW;
             group.addEffect(new LookProcessor.Effect(gl, targets, err -> ui.post(() -> {
@@ -412,6 +483,11 @@ public class MainActivity extends ComponentActivity {
         try {
             camera = provider.bindToLifecycle(this, selector, group.build());
         } catch (Exception e) {
+            if (bokehActive) {
+                bokehFailed = true; // use the app's own blur instead
+                bindCamera();
+                return;
+            }
             if (!glFailed) {
                 glFailed = true;
                 bindCamera();
@@ -423,6 +499,61 @@ public class MainActivity extends ComponentActivity {
         camera.getCameraControl().setZoomRatio(lens.zoom);
         applyEv();
         applyPreviewLook();
+    }
+
+    /** CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION (named only from Android 13). */
+    private static final int STAB_PREVIEW = 2;
+
+    /** Checks on real frames that the phone is stabilizing; if it ignored the request, tries its next kind. */
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private void watchStabilization(Preview.Builder pb) {
+        new Camera2Interop.Extender<>(pb).setSessionCaptureCallback(new CameraCaptureSession.CaptureCallback() {
+            int off = 0;
+            boolean settled = false;
+
+            @Override
+            public void onCaptureCompleted(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request, @NonNull TotalCaptureResult result) {
+                if (settled) return;
+                Integer m = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE);
+                if (m == null) return;
+                if (m != CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) { settled = true; return; }
+                if (++off < 45) return;
+                settled = true;
+                ui.post(() -> {
+                    if (!videoMode || recording != null || stabTry >= 2) return;
+                    stabTry++;
+                    bindCamera();
+                });
+            }
+        });
+    }
+
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private static CameraSelector only(String cameraId) {
+        return new CameraSelector.Builder().addCameraFilter(list -> {
+            List<CameraInfo> out = new java.util.ArrayList<>();
+            for (CameraInfo ci : list) if (Camera2CameraInfo.from(ci).getCameraId().equals(cameraId)) out.add(ci);
+            return out;
+        }).build();
+    }
+
+    /** The lens to use for the phone's own portrait blur, or null if the phone doesn't offer it to apps. */
+    @OptIn(markerClass = ExperimentalCamera2Interop.class)
+    private Lens findBokehLens(List<CameraInfo> infos, Lens wanted) {
+        if (bokehSupported(wanted.cameraId)) return wanted;
+        for (CameraInfo ci : infos) {
+            String id = Camera2CameraInfo.from(ci).getCameraId();
+            if (bokehSupported(id)) return new Lens("portrait", id, 1f);
+        }
+        return null;
+    }
+
+    private boolean bokehSupported(String cameraId) {
+        try {
+            return extensions != null && extensions.isExtensionAvailable(only(cameraId), ExtensionMode.BOKEH);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** Shows the NIGHT button only on phones whose camera offers a night mode to apps. */
@@ -599,6 +730,13 @@ public class MainActivity extends ComponentActivity {
         if (ch.has(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, nr)) {
             o.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nr);
         }
+        if (prefs.getBoolean("stab", true)) {
+            if (stabMode != -1) {
+                o.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, stabMode);
+            } else if (ch.has(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                o.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
+            }
+        }
         if (prefs.getBoolean("fps24", true)) {
             Range<Integer>[] ranges = ch.info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
             if (ranges != null) for (Range<Integer> r : ranges) {
@@ -614,6 +752,7 @@ public class MainActivity extends ComponentActivity {
     private void setMode(boolean video) {
         if (recording != null || video == videoMode) return;
         videoMode = video;
+        stabTry = 0;
         prefs.edit().putBoolean("video", video).apply();
         showMode();
         bindCamera();
@@ -693,7 +832,6 @@ public class MainActivity extends ComponentActivity {
                     return;
                 }
                 lastPhoto = uri;
-                lastMime = "video/mp4";
                 worker.execute(() -> {
                     try {
                         Bitmap th = getContentResolver().loadThumbnail(uri, new Size(160, 160), null);
@@ -920,6 +1058,7 @@ public class MainActivity extends ComponentActivity {
         stab.setText(stabSupported || !videoMode ? "Stabilize video" : "Stabilize video (this lens doesn't support it)");
         stab.setOnCheckedChangeListener((sw, on) -> {
             prefs.edit().putBoolean("stab", on).apply();
+            stabTry = 0;
             if (videoMode && recording == null) bindCamera();
         });
         Switch orig = findViewById(R.id.original);
@@ -965,47 +1104,71 @@ public class MainActivity extends ComponentActivity {
         final boolean keepOriginal = prefs.getBoolean("original", false);
         final boolean denoise = prefs.getBoolean("denoise", true);
         final boolean portrait = kind == KIND_PORTRAIT;
+        final boolean phoneBlur = bokehActive;
         capture.takePicture(worker, new ImageCapture.OnImageCapturedCallback() {
             @Override
             public void onCaptureSuccess(@NonNull ImageProxy image) {
                 ui.post(() -> {
                     busy.setVisibility(View.VISIBLE);
-                    shutter.setEnabled(true);
+                    if (!phoneBlur) shutter.setEnabled(true);
                 });
                 try {
-                    int rot = image.getImageInfo().getRotationDegrees();
-                    ByteBuffer buf = image.getPlanes()[0].getBuffer();
-                    byte[] jpeg = new byte[buf.remaining()];
-                    buf.get(jpeg);
-                    image.close();
+                    final int rot = image.getImageInfo().getRotationDegrees();
+                    final byte[] jpeg = bytes(image);
+                    if (phoneBlur) {
+                        // The moment is captured. Now a quick plain shot, used only for its colours.
+                        ui.post(() -> shootReference(mirror, ref -> develop(jpeg, rot, ref)));
+                    } else {
+                        develop(jpeg, rot, null);
+                    }
+                } catch (Throwable t) {
+                    failed(t);
+                }
+            }
 
+            private void failed(Throwable t) {
+                ui.post(() -> {
+                    shutter.setEnabled(true);
+                    busy.setVisibility(View.GONE);
+                    toast("Couldn't save the photo: " + t.getMessage());
+                });
+            }
+
+            private void develop(byte[] jpeg, int rot, Engine.Img ref) {
+                try {
                     Bitmap bmp = decode(jpeg);
                     bmp = orient(bmp, rot, mirror);
-                    if (wide && bmp.getWidth() > bmp.getHeight()) bmp = cropWide(bmp);
                     String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                    Engine.Img img;
+                    if (ref != null) {
+                        img = Processor.pixels(bmp);
+                        if (Engine.matchColours(img, ref)) {
+                            bmp.recycle();
+                            bmp = Processor.bitmap(img);
+                        }
+                        img = null;
+                    }
+                    if (wide && bmp.getWidth() > bmp.getHeight()) bmp = cropWide(bmp);
                     if (keepOriginal && forApp == null) save(bmp, "LOOKS_" + stamp + "_original");
-                    Engine.Img img = Processor.pixels(bmp);
-                    if (portrait) blurBackground(bmp, img);
+                    img = Processor.pixels(bmp);
+                    if (portrait && !phoneBlur) blurBackground(bmp, img);
                     bmp.recycle();
-                    Bitmap done = Processor.apply(img, using, denoise);
+                    // The phone's portrait shot is already cleaned of noise; cleaning it again would smear skin.
+                    Bitmap done = Processor.apply(img, using, denoise && !phoneBlur);
                     if (forApp != null) {
                         returnPhoto(done, appOut);
                         return;
                     }
-                    Uri uri = save(done, "LOOKS_" + stamp);
+                    Uri uri = save(done, "LOOKS_" + stamp + (!portrait ? "" : phoneBlur ? "_phone_portrait" : "_app_portrait"));
                     Bitmap small = Bitmap.createScaledBitmap(done, 160, Math.max(1, 160 * done.getHeight() / done.getWidth()), true);
                     done.recycle();
                     ui.post(() -> {
                         lastPhoto = uri;
-                        lastMime = "image/jpeg";
                         thumb.setImageBitmap(small);
                         busy.setVisibility(View.GONE);
                     });
                 } catch (Throwable t) {
-                    ui.post(() -> {
-                        busy.setVisibility(View.GONE);
-                        toast("Couldn't save the photo: " + t.getMessage());
-                    });
+                    failed(t);
                 }
             }
 
@@ -1013,10 +1176,78 @@ public class MainActivity extends ComponentActivity {
             public void onError(@NonNull ImageCaptureException e) {
                 ui.post(() -> {
                     shutter.setEnabled(true);
+                    if (phoneBlur && bokehActive) {
+                        bokehFailed = true; // this phone's portrait mode doesn't work for apps: use our own blur
+                        bindCamera();
+                    }
                     toast("Capture failed: " + e.getMessage());
                 });
             }
         });
+    }
+
+    private static byte[] bytes(ImageProxy image) {
+        try {
+            ByteBuffer buf = image.getPlanes()[0].getBuffer();
+            byte[] jpeg = new byte[buf.remaining()];
+            buf.get(jpeg);
+            return jpeg;
+        } finally {
+            image.close();
+        }
+    }
+
+    /**
+     * Takes a plain photo through the app's normal camera settings right after a phone-portrait shot, then puts
+     * the portrait camera back. {@code then} runs on the worker thread, with null if the shot didn't work out.
+     */
+    private void shootReference(boolean mirror, Consumer<Engine.Img> then) {
+        if (!getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED)) {
+            shutter.setEnabled(true);
+            worker.execute(() -> then.accept(null));
+            return;
+        }
+        bindCamera(true);
+        final ImageCapture c = capture;
+        final AtomicBoolean finished = new AtomicBoolean();
+        final Consumer<Engine.Img> finish = ref -> {
+            if (!finished.compareAndSet(false, true)) return;
+            ui.post(() -> {
+                shutter.setEnabled(true);
+                if (capture == c && !isDestroyed()) bindCamera(); // unless the mode was changed meanwhile
+            });
+            worker.execute(() -> then.accept(ref));
+        };
+        if (c == null) {
+            finish.accept(null);
+            return;
+        }
+        // Give exposure and white balance a moment to settle after the switch.
+        ui.postDelayed(() -> {
+            try {
+                c.takePicture(worker, new ImageCapture.OnImageCapturedCallback() {
+                    @Override
+                    public void onCaptureSuccess(@NonNull ImageProxy image) {
+                        Engine.Img ref = null;
+                        try {
+                            int rot = image.getImageInfo().getRotationDegrees();
+                            Bitmap b = orient(decode(bytes(image)), rot, mirror);
+                            ref = Processor.pixels(b);
+                            b.recycle();
+                        } catch (Throwable ignored) {}
+                        finish.accept(ref);
+                    }
+
+                    @Override
+                    public void onError(@NonNull ImageCaptureException e) {
+                        finish.accept(null);
+                    }
+                });
+            } catch (Exception e) {
+                finish.accept(null);
+            }
+        }, 700);
+        ui.postDelayed(() -> finish.accept(null), 6000);
     }
 
     private static Bitmap decode(byte[] jpeg) {
