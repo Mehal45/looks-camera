@@ -290,14 +290,17 @@ public class MainActivity extends ComponentActivity {
 
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera();
         else requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1);
-        // Offer a newer version from GitHub (not when another app just wants a quick photo).
-        if (captureAction == null) updater.check();
+        TextView update = findViewById(R.id.update);
+        update.setText("VERSION " + updater.versionName() + "  ·  CHECK FOR UPDATES");
+        update.setOnClickListener(v -> updater.checkNow(update));
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         updater.resume();
+        // Offer a newer version from GitHub (not when another app just wants a quick photo).
+        if (captureAction == null) updater.check();
         // Corner picture: the newest photo or video (also after deleting some in the gallery).
         worker.execute(() -> {
             Bitmap th = null;

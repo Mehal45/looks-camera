@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -28,27 +29,65 @@ import java.net.URL;
  */
 final class Updater {
     private static final String BASE = "https://github.com/Mehal45/looks-camera/releases/latest/download/";
-    private static boolean checkedThisRun = false;
+    private static final long MINUTE = 60_000L;
 
     private final Activity act;
     private File pendingApk;
+    /** True while a check, the popup or a download is going on, so a second one never opens on top. */
+    private boolean busy;
+    private boolean downloading;
+    /** No automatic check before this time (elapsedRealtime). */
+    private long quietUntil;
 
     Updater(Activity act) {
         this.act = act;
     }
 
-    /** Looks for an update in the background; shows the popup only if a newer version exists. */
+    /**
+     * Looks for an update in the background; shows the popup only if a newer version exists. Runs every time
+     * the app comes to the front, because Android often keeps the app alive between uses.
+     */
     void check() {
-        if (checkedThisRun) return;
-        checkedThisRun = true;
+        if (SystemClock.elapsedRealtime() < quietUntil) return;
+        run(null);
+    }
+
+    /** The "check for updates" button: always checks, and says what it found on the button itself. */
+    void checkNow(TextView button) {
+        run(button);
+    }
+
+    String versionName() {
+        try {
+            return "1.0." + installedVersion();
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    private void run(TextView button) {
+        if (busy) return;
+        busy = true;
+        if (button != null) button.setText("CHECKING…");
         new Thread(() -> {
+            long found = -1, mine = 0;
             try {
-                String text = fetchText(BASE + "version.txt").trim();
-                long latest = Long.parseLong(text);
-                if (latest > installedVersion()) act.runOnUiThread(() -> offer(latest));
+                mine = installedVersion();
+                found = Long.parseLong(fetchText(BASE + "version.txt").trim());
             } catch (Exception ignored) {
-                // No internet or GitHub unreachable: just try again next time.
+                // No internet or GitHub unreachable: tries again the next time the app is opened.
             }
+            final long latest = found, installed = mine;
+            act.runOnUiThread(() -> {
+                busy = false;
+                if (latest >= 0) quietUntil = SystemClock.elapsedRealtime() + MINUTE;
+                if (button != null) {
+                    button.setText(latest < 0 ? "COULDN'T CHECK, NO INTERNET? TAP TO RETRY"
+                            : latest > installed ? "VERSION 1.0." + latest + " IS READY"
+                            : "VERSION " + versionName() + " IS THE NEWEST");
+                }
+                if (latest > installed) offer(latest);
+            });
         }, "update-check").start();
     }
 
@@ -68,15 +107,21 @@ final class Updater {
 
     private void offer(long latest) {
         if (act.isFinishing() || act.isDestroyed()) return;
+        busy = true;
         new AlertDialog.Builder(act)
                 .setTitle("Update available")
                 .setMessage("A new version of Looks Camera is ready (1.0." + latest + "). Update now?")
                 .setPositiveButton("Update", (d, w) -> download())
-                .setNegativeButton("Later", null)
+                .setNegativeButton("Later", (d, w) -> quietUntil = SystemClock.elapsedRealtime() + 6 * 60 * MINUTE)
+                .setOnDismissListener(d -> {
+                    if (!downloading) busy = false;
+                })
                 .show();
     }
 
     private void download() {
+        downloading = true;
+        busy = true;
         LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = (int) (20 * act.getResources().getDisplayMetrics().density);
@@ -123,6 +168,8 @@ final class Updater {
                     c.disconnect();
                 }
                 act.runOnUiThread(() -> {
+                    downloading = busy = false;
+                    quietUntil = SystemClock.elapsedRealtime() + 5 * MINUTE;
                     dlg.dismiss();
                     if (canInstall()) {
                         install(apk);
@@ -141,6 +188,8 @@ final class Updater {
                 });
             } catch (Exception e) {
                 act.runOnUiThread(() -> {
+                    downloading = busy = false;
+                    quietUntil = SystemClock.elapsedRealtime() + MINUTE;
                     dlg.dismiss();
                     new AlertDialog.Builder(act)
                             .setTitle("Update failed")
